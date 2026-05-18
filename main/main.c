@@ -131,7 +131,11 @@ void app_main(void)
     if (xTaskCreateWithCaps(statistics_task, "statistics", 8192, (void *) &GLOBAL_STATE, 3, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGE(TAG, "Error creating statistics task");
     }
-    if (xTaskCreate(hashanchor_task, "hashanchor", 24576, (void *) &GLOBAL_STATE, 3, NULL) != pdPASS) {
+    /* Was 24576 — only needed for TLS handshake when hashanchorEnabled=true.
+     * With HTTPS disabled (NVS hashanchorEnabled=false) the task only does
+     * boat_crypto_init (~5KB stack) then vTaskDelay. Shrinking saves ~16KB
+     * internal SRAM, which BLE Central GATT discovery needs. */
+    if (xTaskCreate(hashanchor_task, "hashanchor", 8192, (void *) &GLOBAL_STATE, 3, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Error creating hashanchor task");
     }
 

@@ -12,12 +12,24 @@ CONFIG_BT_NIMBLE_ENABLED=y
 # NimBLE configuration
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 CONFIG_BT_NIMBLE_MAX_BONDS=0
+# IDF v5.5.1: PINNED_TO_CORE=1 makes the device reboot every ~12s with NO BLE
+# session active. The 2026-04-13 HANDOFF claim of "=1" was an earlier IDF where
+# core 0 vs WiFi was the real conflict; keep at 0 on v5.5.1 (verified
+# 2026-05-18). If you upgrade IDF, retest this flag.
 CONFIG_BT_NIMBLE_PINNED_TO_CORE=0
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+
+# NimBLE host task stack — default 4KB starves GATT discovery callbacks
+# (verified 2026-05-18: with 4KB the buyer reliably crashes between
+# `discovering` and `negotiating`; 8KB completes the whole purchase flow).
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
+
+# Larger mbuf pool — default 12 starves BLE Central + GATT discovery (2026-04-13 fix)
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=16
 
 # GAP device name
 CONFIG_BT_NIMBLE_GAP_DEVICE_NAME_MAX_LEN=31

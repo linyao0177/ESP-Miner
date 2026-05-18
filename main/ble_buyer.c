@@ -20,6 +20,10 @@
 #include "hashanchor.h"
 #include "display.h"
 #include "nvs_config.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 
 static const char *TAG = "ble_buyer";
@@ -100,6 +104,19 @@ static void auto_timer_cb(TimerHandle_t t)
         xTimerStop(s_auto_timer, 0);
         return;
     }
+
+    /* Demo stability: NimBLE Central reconnect leaks ~800B internal SRAM per
+     * session. When free internal heap drops below 5 KB, do a controlled
+     * reboot — NVS-persisted auto params let demo resume automatically after
+     * ~8s. Without this, the device hard-crashes after ~12 minutes of demo. */
+    size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (free_internal < 5000) {
+        ESP_LOGW("ble_buyer", "Heap low (%u B internal), restarting for demo continuity",
+                 (unsigned)free_internal);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        esp_restart();
+    }
+
     if (s_result.state == BLE_BUYER_COMPLETE ||
         s_result.state == BLE_BUYER_ERROR ||
         s_result.state == BLE_BUYER_IDLE) {
@@ -255,12 +272,14 @@ static int auth_to_json(const boat_nano_auth_t *a, char *out, size_t max)
     for (int i = 24; i < 32; i++)
         val_dec = (val_dec << 8) | a->value[i];
 
-    /* Minimal JSON (~220 bytes): omit from/to (eCandle knows both from session).
-     * Must be < 253 bytes (MTU 256 - 3 ATT overhead). */
+    /* Minimal JSON: omit from/to (eCandle knows both from session).
+     * `va` = value (amount, μUSDC), `vaft` = validAfter (used in EIP-712 hash).
+     * Hits ~260 bytes — close to MTU 256 limit; if write truncates, MTU needs
+     * to be re-negotiated higher between buyer and seller. */
     return snprintf(out, max,
-        "{\"va\":\"%" PRIu64 "\",\"vb\":%" PRIu32 ","
+        "{\"va\":\"%" PRIu64 "\",\"vaft\":%" PRIu32 ",\"vb\":%" PRIu32 ","
         "\"n\":\"%s\",\"sig\":\"%s\"}",
-        val_dec, a->valid_before, nonce_h, sig_h);
+        val_dec, a->valid_after, a->valid_before, nonce_h, sig_h);
 }
 
 /* ---- Forward declarations ---- */
@@ -367,9 +386,13 @@ static void sign_and_send_slice(const char *slice_json)
         boat_pal_random(slice.nonce, 32);
         slice.valid_after = 0;
     }
-    /* Always use 4-day window for settle compatibility
-     * (eCandle SliceRequest sends validBefore=now+10s which expires before settle) */
-    slice.valid_before = boat_pal_time() + 345600;
+    /* Circle Gateway @circle-fin/x402-batching v3.x requires
+     * `validBefore - validAfter ≥ 604800 seconds (7 days)`. That's the actual
+     * threshold behind the misleading `authorization_validity_too_short` error.
+     * Window: vA=now-60 .. vB=now+604900 (7d+100s+60s clock-skew buffer). */
+    uint32_t now = boat_pal_time();
+    slice.valid_after  = now - 60;
+    slice.valid_before = now + 604900;
 
     /* Set EIP-712 domain: GatewayWalletBatched (Arc USDC doesn't support EIP-3009 directly) */
     boat_pay_set_domain_ext(CHAIN_ID, GATEWAY_ARC, DOMAIN_NAME, DOMAIN_VERSION);
@@ -410,10 +433,10 @@ static void sign_and_send_slice(const char *slice_json)
     memcpy(auth.s, sig65 + 32, 32);
     auth.v = sig65[64];
 
-    /* Build JSON */
-    char *pay_json = malloc(600);
-    if (!pay_json) { s_result.state = BLE_BUYER_ERROR; return; }
-    int len = auth_to_json(&auth, pay_json, 600);
+    /* Build JSON — static buffer to avoid per-slice malloc/free fragmenting
+     * internal SRAM over long auto-mode runs. */
+    static char pay_json[600];
+    int len = auth_to_json(&auth, pay_json, sizeof(pay_json));
 
     ESP_LOGI(TAG, "Slice #%" PRIu32 " signed (v=%d), writing %d bytes...",
              s_result.slices_paid + 1, auth.v, len);
@@ -424,7 +447,6 @@ static void sign_and_send_slice(const char *slice_json)
                                    pay_json, (uint16_t)len,
                                    NULL, NULL);
     s_result.last_write_rc = rc;
-    free(pay_json);
 
     ESP_LOGI(TAG, "write_flat rc=%d len=%d handle=%d", rc, len, h_slice_payment);
 
@@ -470,8 +492,10 @@ static int on_verify_debug_read(uint16_t conn, const struct ble_gatt_error *erro
 {
     if (error->status == 0 && attr) {
         uint16_t len = OS_MBUF_PKTLEN(attr->om);
-        char *json = malloc(len + 1);
-        if (json) {
+        /* Static buffer: avoids per-read malloc/free that fragments heap over
+         * long auto-mode runs. 512 covers MTU 512 payload. */
+        static char json[512];
+        if (len < sizeof(json)) {
             ble_hs_mbuf_to_flat(attr->om, json, len, NULL);
             json[len] = '\0';
 
@@ -489,7 +513,6 @@ static int on_verify_debug_read(uint16_t conn, const struct ble_gatt_error *erro
             if (last_verify[0]) {
                 snprintf(s_result.error, sizeof(s_result.error), "verify_dbg: %.100s", last_verify);
             }
-            free(json);
         }
     }
     return 0;
@@ -1046,12 +1069,13 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_NOTIFY_RX: {
         uint16_t len = OS_MBUF_PKTLEN(event->notify_rx.om);
-        uint8_t *buf = malloc(len + 1);
-        if (buf) {
+        /* Static buffer: per-notify malloc/free was fragmenting heap badly
+         * during long auto runs (Bitaxe would crash after ~10 min). */
+        static uint8_t buf[512];
+        if (len < sizeof(buf)) {
             ble_hs_mbuf_to_flat(event->notify_rx.om, buf, len, NULL);
             buf[len] = '\0';
-            handle_notify(event->notify_rx.attr_handle, buf, len);
-            free(buf);
+            handle_notify(event->notify_rx.attr_handle, (uint8_t *)buf, len);
         }
         break;
     }
@@ -1108,12 +1132,61 @@ esp_err_t ble_buyer_init(const boat_keypair_t *kp)
 static int      s_pending_auto = 0;
 static uint64_t s_pending_threshold = 0;
 
+/* Persist auto params so post-restart boot can resume demo without manual POST.
+ * Namespace "boat" / keys: name, thresh, max, secs, on. */
+static void boat_auto_save(const char *device_name, uint64_t threshold,
+                            uint32_t max_slices, uint32_t slice_seconds)
+{
+    nvs_handle_t h;
+    if (nvs_open("boat", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_str(h, "name", device_name ? device_name : "ECandle");
+    nvs_set_u64(h, "thresh", threshold);
+    nvs_set_u32(h, "max", max_slices);
+    nvs_set_u32(h, "secs", slice_seconds);
+    nvs_set_u8(h, "on", 1);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void boat_auto_clear(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("boat", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "on", 0);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/* Called at boot after s_kp is ready, to auto-resume after low-heap restart. */
+esp_err_t ble_buyer_resume_if_persisted(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("boat", NVS_READONLY, &h) != ESP_OK) return ESP_ERR_NOT_FOUND;
+    uint8_t on = 0;
+    nvs_get_u8(h, "on", &on);
+    if (!on) { nvs_close(h); return ESP_ERR_NOT_FOUND; }
+    char name[32] = "ECandle";
+    size_t nlen = sizeof(name);
+    nvs_get_str(h, "name", name, &nlen);
+    uint64_t thresh = 60;
+    uint32_t max_s = 2, secs = 6;
+    nvs_get_u64(h, "thresh", &thresh);
+    nvs_get_u32(h, "max", &max_s);
+    nvs_get_u32(h, "secs", &secs);
+    nvs_close(h);
+    ESP_LOGI(TAG, "Auto-resume from NVS: %s thresh=%" PRIu64 " max=%" PRIu32 " secs=%" PRIu32,
+             name, thresh, max_s, secs);
+    return ble_buyer_start_auto(name, thresh, max_s, secs);
+}
+
 esp_err_t ble_buyer_start_auto(const char *device_name,
                                 uint64_t threshold,
                                 uint32_t max_slices,
                                 uint32_t slice_seconds)
 {
     if (!s_kp) return ESP_ERR_INVALID_STATE;
+    /* Persist for post-restart resume — survives low-heap auto-reboot. */
+    boat_auto_save(device_name, threshold, max_slices, slice_seconds);
     /* Stash auto params BEFORE start — start() applies them after memset */
     s_pending_auto = 1;
     s_pending_threshold = threshold > 0 ? threshold : DEFAULT_THRESHOLD;
@@ -1216,6 +1289,8 @@ void ble_buyer_cancel(void)
     stop_mining();
     s_result.auto_mode = 0;
     s_result.state = BLE_BUYER_IDLE;
+    /* Explicit cancel = user wants to stop; do not auto-resume after reboot. */
+    boat_auto_clear();
     session_ended();
 }
 

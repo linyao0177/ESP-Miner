@@ -74,6 +74,13 @@ const ble_buyer_result_t *ble_buyer_get_result(void);
 /* Cancel ongoing session / auto loop */
 void ble_buyer_cancel(void);
 
+/* Resume auto loop from NVS-persisted params (call at boot after keypair init).
+ * Returns ESP_ERR_NOT_FOUND if no persisted auto session. */
+esp_err_t ble_buyer_resume_if_persisted(void);
+
+/* Clear NVS persistence so next boot does NOT auto-resume. */
+void boat_auto_clear(void);
+
 #else
 
 static inline esp_err_t ble_buyer_init(const boat_keypair_t *kp) { return ESP_OK; }
@@ -81,6 +88,8 @@ static inline esp_err_t ble_buyer_start_auto(const char *n, uint64_t t, uint32_t
 static inline esp_err_t ble_buyer_start(const char *n, uint32_t m, uint32_t s) { return ESP_OK; }
 static inline const void *ble_buyer_get_result(void) { return NULL; }
 static inline void ble_buyer_cancel(void) {}
+static inline esp_err_t ble_buyer_resume_if_persisted(void) { return ESP_OK; }
+static inline void boat_auto_clear(void) {}
 
 #endif
 #endif

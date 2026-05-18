@@ -216,6 +216,13 @@ void hashanchor_task(void *pvParameters)
     /* Initialize BLE buyer (central role for eCandle payments) */
     ble_buyer_init(&kp);
 
+    /* Resume auto-buy loop if a session was persisted to NVS before the last
+     * (controlled) restart. Survives the low-heap auto-reboot in
+     * ble_buyer.c:auto_timer_cb so demos run uninterrupted. */
+    if (ble_buyer_resume_if_persisted() == ESP_OK) {
+        ESP_LOGI(TAG, "BLE buyer auto-resumed from NVS");
+    }
+
     /* Initialize Claw agent (x402 offers, heartbeat config) */
     claw_init(&kp, state);
 
