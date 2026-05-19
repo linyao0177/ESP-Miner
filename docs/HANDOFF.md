@@ -1,5 +1,12 @@
 # Bitaxe BLE Energy Nanopayment Demo — 交接文档
 
+> ⚠️ **SUPERSEDED 2026-05-19.** Several values in this document are now
+> wrong (`PINNED_TO_CORE=1`, `validBefore = now + 345600s`, "boat-mwr is a
+> git submodule", release `v2.13.1-hashanchor-6` as current). For up-to-date
+> Bitaxe-firmware-only handoff, see
+> [BITAXE-FIRMWARE-HANDOFF.md](./BITAXE-FIRMWARE-HANDOFF.md). This file is
+> kept as historical reference only.
+
 ## 1. 项目概述
 
 Bitaxe（ESP32-S3 比特币矿机）改造固件，增加 **BLE 能源微支付**功能。Bitaxe 作为 **能源买家**，通过 BLE 扫描 eCandle（ESP32-C3 能源卖家），按 slice 使用 EIP-3009 `TransferWithAuthorization` 进行微支付。买电时风扇转（挖矿），价格过高时停止。
