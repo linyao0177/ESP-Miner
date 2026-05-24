@@ -377,6 +377,21 @@ static void sign_and_send_slice(const char *slice_json)
         if (buf[0]) {
             uint64_t rt = (uint64_t)atoi(buf);
             if (rt > 0) {
+                /* Mid-stream threshold re-check: SliceRequest may revise price
+                 * upward after scan-time gating (line 924). Without this, the
+                 * buyer would happily sign a slice at the new price even if it
+                 * exceeds the user-set ceiling. */
+                if (s_result.auto_mode && rt > s_result.threshold) {
+                    ESP_LOGW(TAG, "Mid-stream price %" PRIu64 " > threshold %" PRIu64
+                             ", aborting session", rt, s_result.threshold);
+                    snprintf(s_result.error, sizeof(s_result.error),
+                             "mid-stream price %" PRIu64 " > thr %" PRIu64,
+                             rt, s_result.threshold);
+                    s_result.price_per_slice = rt; /* update OLED to show why */
+                    s_result.state = BLE_BUYER_DECIDING;
+                    ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+                    return;
+                }
                 slice_price = rt;
                 s_result.price_per_slice = rt; /* update for OLED display */
             }
@@ -505,6 +520,19 @@ static int on_verify_debug_read(uint16_t conn, const struct ble_gatt_error *erro
                 s_result.price_per_slice = rt_price;
                 s_result.price_per_kwh = 0; /* force recalc from new price */
                 oled_update();
+                /* Same threshold re-check as SliceRequest path: post-payment
+                 * DeviceInfo read can also report a revised price. */
+                if (s_result.auto_mode && rt_price > s_result.threshold) {
+                    ESP_LOGW(TAG, "DeviceInfo price %" PRIu64 " > threshold %" PRIu64
+                             ", aborting session", rt_price, s_result.threshold);
+                    snprintf(s_result.error, sizeof(s_result.error),
+                             "info price %" PRIu64 " > thr %" PRIu64,
+                             rt_price, s_result.threshold);
+                    s_result.state = BLE_BUYER_DECIDING;
+                    if (s_conn != BLE_HS_CONN_HANDLE_NONE) {
+                        ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+                    }
+                }
             }
 
             /* Store verify debug info */
