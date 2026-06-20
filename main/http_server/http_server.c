@@ -1502,6 +1502,12 @@ static esp_err_t GET_ble_buy_status(httpd_req_t *req)
     if (r->price_per_slice)
         n += snprintf(json + n, 1024 - n, ",\"price_per_slice\":%llu",
                      (unsigned long long)r->price_per_slice);
+    {
+        /* MPP authorizedSigner: pre-provision in cloud before opening channel. */
+        const char *signer = ble_buyer_signer_address();
+        if (signer && signer[0])
+            n += snprintf(json + n, 1024 - n, ",\"signer_address\":\"%s\"", signer);
+    }
     n += snprintf(json + n, 1024 - n,
         ",\"write_rc\":%d,\"write_len\":%d,\"mtu\":%d"
         ",\"h_pay\":%d,\"h_req\":%d,\"svc\":\"%d-%d\"",

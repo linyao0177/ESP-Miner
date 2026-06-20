@@ -71,6 +71,10 @@ esp_err_t ble_buyer_start(const char *device_name,
 /* Get current session result */
 const ble_buyer_result_t *ble_buyer_get_result(void);
 
+/* Device signer address ("0x..."), == MPP channel authorizedSigner.
+ * Pre-provision this in cloud before opening the StreamChannel (step 0). */
+const char *ble_buyer_signer_address(void);
+
 /* Cancel ongoing session / auto loop */
 void ble_buyer_cancel(void);
 
@@ -87,6 +91,7 @@ static inline esp_err_t ble_buyer_init(const boat_keypair_t *kp) { return ESP_OK
 static inline esp_err_t ble_buyer_start_auto(const char *n, uint64_t t, uint32_t m, uint32_t s) { return ESP_OK; }
 static inline esp_err_t ble_buyer_start(const char *n, uint32_t m, uint32_t s) { return ESP_OK; }
 static inline const void *ble_buyer_get_result(void) { return NULL; }
+static inline const char *ble_buyer_signer_address(void) { return ""; }
 static inline void ble_buyer_cancel(void) {}
 static inline esp_err_t ble_buyer_resume_if_persisted(void) { return ESP_OK; }
 static inline void boat_auto_clear(void) {}

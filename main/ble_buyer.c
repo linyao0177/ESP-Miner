@@ -15,6 +15,7 @@
 #include "host/ble_gatt.h"
 #include "boat_crypto.h"
 #include "boat_nano.h"
+#include "boat_mpp.h"
 #include "boat_pay.h"
 #include "boat_pal.h"
 #include "hashanchor.h"
@@ -88,6 +89,15 @@ static uint16_t s_svc_end_handle = 0;
 
 /* Seller address in binary */
 static uint8_t s_seller_addr[20] = {0};
+
+/* ---- MPP / Tempo rail (TIP-1034 streaming voucher) ----
+ * Additive: selected per-offer by `rail=="mpp-tempo"`. When inactive the
+ * legacy Circle EIP-3009 path is used unchanged. */
+static int      s_rail_mpp = 0;             /* 1 if current offer is mpp-tempo */
+static uint8_t  s_channel_id[32] = {0};     /* StreamChannel id (from offer.extra) */
+static char     s_channel_id_hex[67] = {0}; /* "0x"+64 hex, for change-detect + wrapper */
+static int      s_have_channel = 0;         /* 1 once a channelId has been received */
+static uint64_t s_cumulative = 0;           /* running cumulative µUSDC for current channel */
 
 /* Forward decls */
 static int gap_event(struct ble_gap_event *event, void *arg);
@@ -343,12 +353,151 @@ static void session_ended(void)
     oled_update();
 }
 
+/* ---- MPP cumulative persistence (survives controlled reboots) ----
+ * This firmware does a controlled reboot when internal heap drops below 5 KB
+ * (see auto_timer_cb). The StreamChannel is long-lived across sessions/reboots,
+ * so cumulativeAmount must NOT reset to 0 on boot — a voucher below the
+ * facilitator's per-channel monotonic high-water would be rejected. We persist
+ * {channelId, cumulative} in NVS ("boat" namespace) after each slice and restore
+ * it when the next offer carries the same channelId. */
+static void mpp_cum_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("boat", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_str(h, "mpp_ch", s_channel_id_hex);
+    nvs_set_u64(h, "mpp_cum", s_cumulative);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/* Return persisted cumulative for `ch_hex`, or 0 if none / different channel. */
+static uint64_t mpp_cum_load(const char *ch_hex)
+{
+    nvs_handle_t h;
+    if (nvs_open("boat", NVS_READONLY, &h) != ESP_OK) return 0;
+    char saved[67] = {0};
+    size_t sl = sizeof(saved);
+    uint64_t cum = 0;
+    if (nvs_get_str(h, "mpp_ch", saved, &sl) == ESP_OK &&
+        strcmp(saved, ch_hex) == 0) {
+        nvs_get_u64(h, "mpp_cum", &cum);
+    }
+    nvs_close(h);
+    return cum;
+}
+
+/* ---- MPP/Tempo: sign cumulative StreamVoucher and write wrapper ----
+ * Wire wrapper (wire-contract §3): the seller forwards this byte-for-byte to
+ * MQTT, so field names/shape must match exactly. */
+static void sign_and_send_slice_mpp(const char *slice_json)
+{
+    if (!s_have_channel) {
+        ESP_LOGW(TAG, "MPP slice without channelId — offer missing extra.channelId");
+        snprintf(s_result.error, sizeof(s_result.error), "mpp: no channelId");
+        return;
+    }
+
+    /* Single price source = offer.amount (mirrored into price_per_slice). The
+     * MPP 0xEE03 SliceRequest carries no independent price (pure trigger). */
+    uint64_t delta_micro = s_result.price_per_slice;
+
+    /* Mid-stream threshold re-check: over-price → stop + request close (close is
+     * executed on-chain by cloud). Mirrors the Circle path's guard. */
+    if (s_result.auto_mode && delta_micro > s_result.threshold) {
+        ESP_LOGW(TAG, "MPP mid-stream price %" PRIu64 " > threshold %" PRIu64
+                 ", aborting session", delta_micro, s_result.threshold);
+        snprintf(s_result.error, sizeof(s_result.error),
+                 "mid-stream price %" PRIu64 " > thr %" PRIu64,
+                 delta_micro, s_result.threshold);
+        s_result.state = BLE_BUYER_DECIDING;
+        ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+        return;
+    }
+
+    /* slice_id: prefer seller-provided, else local counter. */
+    uint32_t slice_id = s_result.slices_paid;
+    if (slice_json) {
+        char buf[20] = {0};
+        if (jget(slice_json, "slice_id", buf, sizeof(buf)) == 0 && buf[0])
+            slice_id = (uint32_t)atoi(buf);
+    }
+
+    /* Accumulate: cumulativeAmount is monotonic per channel. */
+    s_cumulative += delta_micro;
+
+    /* EIP-712 uint96 encoding: 12-byte big-endian. uint64 cumulative is ample
+     * for the demo (uint96 max ~7.9e28 µUSDC); high 4 bytes stay zero. */
+    uint8_t cum12[12] = {0};
+    for (int i = 0; i < 8; i++)
+        cum12[11 - i] = (uint8_t)(s_cumulative >> (i * 8));
+
+    uint8_t sig[65];
+    boat_err_t err = boat_mpp_sign(s_kp, s_channel_id, cum12, sig);
+    if (err != BOAT_OK) {
+        ESP_LOGE(TAG, "boat_mpp_sign failed: %d", err);
+        snprintf(s_result.error, sizeof(s_result.error), "mpp sign: %d", err);
+        s_result.state = BLE_BUYER_ERROR;
+        s_cumulative -= delta_micro; /* roll back: voucher not emitted */
+        return;
+    }
+
+    /* Compact signature hex: 0x + r(64) + s(64) + v(2) */
+    char sig_h[135];
+    memcpy(sig_h, "0x", 2);
+    boat_bytes_to_hex(sig, 64, sig_h + 2);
+    snprintf(sig_h + 130, 5, "%02x", (unsigned)sig[64]);
+
+    static char pay_json[400];
+    int len = snprintf(pay_json, sizeof(pay_json),
+        "{\"rail\":\"mpp-tempo\",\"channelId\":\"%s\","
+        "\"cumulativeAmount\":\"%" PRIu64 "\",\"sig\":\"%s\","
+        "\"slice_id\":%" PRIu32 ",\"delta_micro\":%" PRIu64 "}",
+        s_channel_id_hex, s_cumulative, sig_h, slice_id, delta_micro);
+
+    ESP_LOGI(TAG, "MPP voucher slice #%" PRIu32 " cum=%" PRIu64 " (%d bytes)",
+             s_result.slices_paid + 1, s_cumulative, len);
+
+    s_result.last_write_len = len;
+    int rc = ble_gattc_write_flat(s_conn, h_slice_payment,
+                                   pay_json, (uint16_t)len, NULL, NULL);
+    s_result.last_write_rc = rc;
+    if (rc != 0) {
+        ESP_LOGE(TAG, "MPP BLE write failed: %d (len=%d)", rc, len);
+        snprintf(s_result.error, sizeof(s_result.error), "write:%d len=%d", rc, len);
+        s_result.state = BLE_BUYER_ERROR;
+        s_cumulative -= delta_micro; /* roll back: voucher not delivered */
+        return;
+    }
+
+    /* Persist after a successful write so a reboot resumes at-or-above the
+     * facilitator high-water (accumulative vouchers are idempotent). */
+    mpp_cum_save();
+
+    s_result.slices_paid++;
+    s_result.total_paid += delta_micro;
+    oled_update();
+    ESP_LOGI(TAG, "MPP slice #%" PRIu32 "/%" PRIu32 " paid, cum=%" PRIu64,
+             s_result.slices_paid, s_result.max_slices, s_cumulative);
+
+    /* Reserve last 2 slices for ESP32 power (same as Circle path). */
+    if (s_result.slices_paid >= s_result.max_slices - 2 && s_result.mining_active) {
+        ESP_LOGW(TAG, "Approaching max slices — stopping BM1370 to reserve ESP32 power");
+        stop_mining();
+    }
+}
+
 /* ---- Sign a slice payment and write to eCandle ---- */
 
 static void sign_and_send_slice(const char *slice_json)
 {
     if (!s_kp || s_conn == BLE_HS_CONN_HANDLE_NONE || !h_slice_payment) {
         ESP_LOGE(TAG, "Cannot send slice: not connected");
+        return;
+    }
+
+    /* MPP/Tempo rail: cumulative voucher path (selected by the current offer). */
+    if (s_rail_mpp) {
+        sign_and_send_slice_mpp(slice_json);
         return;
     }
 
@@ -514,9 +663,11 @@ static int on_verify_debug_read(uint16_t conn, const struct ble_gatt_error *erro
             ble_hs_mbuf_to_flat(attr->om, json, len, NULL);
             json[len] = '\0';
 
-            /* Update realtime price from DeviceInfo for next slice */
+            /* Update realtime price from DeviceInfo for next slice.
+             * MPP rail ignores this: its single price source is offer.amount
+             * (0xEE02 re-notify), so DeviceInfo must not override it. */
             uint64_t rt_price = jget_u64(json, "price_uslice");
-            if (rt_price > 0) {
+            if (!s_rail_mpp && rt_price > 0) {
                 s_result.price_per_slice = rt_price;
                 s_result.price_per_kwh = 0; /* force recalc from new price */
                 oled_update();
@@ -819,12 +970,21 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
         /* StreamOffer: parse price and confirm */
         ESP_LOGI(TAG, "StreamOffer: %s", json);
 
-        s_result.price_per_slice = jget_u64(json, "price_per_slice");
-        if (s_result.price_per_slice == 0) {
-            s_result.price_per_slice = jget_u64(json, "price_uslice");
-        }
-        if (s_result.price_per_slice == 0) {
+        /* Rail detection: a JSON offer with rail=="mpp-tempo" selects the MPP
+         * path; otherwise the legacy Circle path runs unchanged (additive). */
+        char rail[20] = {0};
+        jget(json, "rail", rail, sizeof(rail));
+        s_rail_mpp = (strstr(rail, "mpp-tempo") != NULL);
+
+        if (s_rail_mpp) {
+            /* MPP single price source = offer.amount (re-notified on change). */
             s_result.price_per_slice = jget_u64(json, "amount");
+        } else {
+            s_result.price_per_slice = jget_u64(json, "price_per_slice");
+            if (s_result.price_per_slice == 0)
+                s_result.price_per_slice = jget_u64(json, "price_uslice");
+            if (s_result.price_per_slice == 0)
+                s_result.price_per_slice = jget_u64(json, "amount");
         }
 
         /* Parse $/kWh for OLED (eCandle sends as string e.g. "0.93") */
@@ -839,8 +999,42 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
             boat_hex_to_bytes(pay_to, s_seller_addr, 20);
         }
 
-        ESP_LOGI(TAG, "Price: %" PRIu64 " USDC/slice, payTo: %s",
-                 s_result.price_per_slice, s_result.seller_addr);
+        if (s_rail_mpp) {
+            /* channelId from offer.extra — authoritative value from cloud open();
+             * the device never derives it. A new channelId restarts cumulative
+             * (restoring any NVS-persisted value for the same channel so the
+             * cumulative survives controlled reboots). Domain fields in
+             * offer.extra are cross-check only — boat_mpp_sign hardcodes the
+             * domainSeparator (model X). */
+            char ch_hex[67] = {0};
+            jget(json, "channelId", ch_hex, sizeof(ch_hex));
+            if (ch_hex[0]) {
+                if (strcmp(ch_hex, s_channel_id_hex) != 0) {
+                    s_cumulative = mpp_cum_load(ch_hex); /* resume same channel, else 0 */
+                    strncpy(s_channel_id_hex, ch_hex, sizeof(s_channel_id_hex) - 1);
+                    boat_hex_to_bytes(ch_hex, s_channel_id, 32);
+                    s_have_channel = 1;
+                    ESP_LOGI(TAG, "MPP channel %s (resume cum=%" PRIu64 ")",
+                             ch_hex, s_cumulative);
+                }
+            } else {
+                ESP_LOGW(TAG, "MPP offer missing extra.channelId — cannot sign");
+                s_have_channel = 0;
+            }
+            ESP_LOGI(TAG, "MPP offer: amount=%" PRIu64 " channel=%s",
+                     s_result.price_per_slice, s_channel_id_hex);
+        } else {
+            ESP_LOGI(TAG, "Price: %" PRIu64 " USDC/slice, payTo: %s",
+                     s_result.price_per_slice, s_result.seller_addr);
+        }
+
+        /* Don't start a session we can't pay for: MPP requires a channelId
+         * (D's escrow gate guarantees one, this is defensive). */
+        if (s_rail_mpp && !s_have_channel) {
+            ESP_LOGW(TAG, "MPP offer without channelId — not starting session");
+            oled_update();
+            return;
+        }
 
         /* Send first SlicePayment immediately */
         s_result.state = BLE_BUYER_STREAMING;
@@ -1152,6 +1346,11 @@ esp_err_t ble_buyer_init(const boat_keypair_t *kp)
     s_kp = kp;
     memset(&s_result, 0, sizeof(s_result));
     ESP_LOGI(TAG, "BLE buyer init (ETH: %s)", kp->eth_addr_hex);
+    /* MPP/Tempo step-0: this address must be pre-provisioned in cloud as the
+     * channel authorizedSigner (== ecrecover(voucher)). Logged distinctly so the
+     * demo operator can copy it byte-exact before cloud opens the channel. */
+    ESP_LOGW(TAG, "MPP authorizedSigner = %s  (pre-provision in cloud before open())",
+             kp->eth_addr_hex);
     return ESP_OK;
 }
 
@@ -1306,6 +1505,11 @@ esp_err_t ble_buyer_start(const char *device_name,
 const ble_buyer_result_t *ble_buyer_get_result(void)
 {
     return &s_result;
+}
+
+const char *ble_buyer_signer_address(void)
+{
+    return s_kp ? s_kp->eth_addr_hex : "";
 }
 
 void ble_buyer_cancel(void)
