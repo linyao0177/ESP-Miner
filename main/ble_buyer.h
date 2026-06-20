@@ -28,7 +28,6 @@ typedef struct {
     char seller_addr[43];        /* seller ETH address (payTo) */
     char seller_name[32];        /* BLE device name */
     uint64_t price_per_slice;    /* USDC base units from advertising/offer */
-    float price_per_kwh;         /* $/kWh from StreamOffer (for OLED display) */
     uint64_t threshold;          /* profitability threshold (USDC base units/slice) */
     uint32_t slice_seconds;
     uint32_t max_slices;
@@ -47,6 +46,11 @@ typedef struct {
     uint16_t svc_end;            /* 0xEE00 service end handle */
     uint8_t seller_available_wh; /* from advertising */
     uint8_t seller_state;        /* from advertising (0=IDLE) */
+    /* ---- BLE diagnostics (visible via /api/boat/buy, no serial needed) ---- */
+    int      dbg_disc_reason;    /* last BLE disconnect reason */
+    int      dbg_start_attempts; /* times do_write_stream_request() ran */
+    int      dbg_start_rc;       /* rc of the last START ble_gattc_write_flat */
+    uint16_t dbg_start_handle;   /* handle the START write targeted */
     char error[128];
 } ble_buyer_result_t;
 

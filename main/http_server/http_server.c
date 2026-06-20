@@ -1513,6 +1513,9 @@ static esp_err_t GET_ble_buy_status(httpd_req_t *req)
         ",\"h_pay\":%d,\"h_req\":%d,\"svc\":\"%d-%d\"",
         r->last_write_rc, r->last_write_len, r->last_mtu,
         r->h_payment, r->h_request, r->svc_start, r->svc_end);
+    n += snprintf(json + n, 1024 - n,
+        ",\"disc_reason\":%d,\"start_attempts\":%d,\"start_rc\":%d,\"start_handle\":%d",
+        r->dbg_disc_reason, r->dbg_start_attempts, r->dbg_start_rc, r->dbg_start_handle);
     if (r->auto_mode)
         n += snprintf(json + n, 1024 - n, ",\"auto\":true,\"threshold\":%llu,\"sessions\":%lu",
                      (unsigned long long)r->threshold, (unsigned long)r->total_sessions);

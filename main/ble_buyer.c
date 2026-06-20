@@ -141,7 +141,7 @@ static void auto_timer_cb(TimerHandle_t t)
         ble_gap_adv_stop();
         uint8_t at;
         ble_hs_id_infer_auto(0, &at);
-        struct ble_gap_disc_params p = { .filter_duplicates = 0, .passive = 1 };
+        struct ble_gap_disc_params p = { .filter_duplicates = 0, .passive = 0 };
         int rc = ble_gap_disc(at, 15000, &p, gap_event, NULL);
         if (rc != 0) {
             ESP_LOGW("ble_buyer", "Auto watchdog: ble_gap_disc failed: %d", rc);
@@ -154,13 +154,11 @@ static void oled_update(void)
 {
     char l1[48], l2[48], l3[48];
 
-    /* Convert price: price_per_kWh = price_per_slice / 1000
-     * (per eCandle PRD: 42 μUSD/slice = $0.042/kWh) */
-    /* $/kWh = (price_uslice / 1e6) / 0.0000417
-     * Same as eCandle: PRICE_WH_FACTOR = 1/0.0000417 ≈ 23981 */
-    double price_kwh = (s_result.price_per_kwh > 0)
-        ? (double)s_result.price_per_kwh
-        : (double)s_result.price_per_slice / 1000000.0 / 0.0000417;
+    /* $/kWh = (price_uslice / 1e6) / 0.0000417 — same hardcoded constant as the
+     * demo Payment Log so OLED and demo always agree. (slice_seconds=10 is the
+     * narrative; build21- earlier cached an eCandle-reported string that could
+     * go stale across WAITING.) */
+    double price_kwh = (double)s_result.price_per_slice / 1000000.0 / 0.0000417;
     double paid_usd = (double)s_result.total_paid / 1000000.0;
 
     switch (s_result.state) {
@@ -171,7 +169,11 @@ static void oled_update(void)
         break;
     case BLE_BUYER_WAITING:
         snprintf(l1, 48, "%s", s_result.seller_name);
-        snprintf(l2, 48, "$%.2f/kWh TOO HIGH", price_kwh);
+        if (s_adv_price > s_result.threshold) {
+            snprintf(l2, 48, "$%.2f/kWh TOO HIGH", price_kwh);
+        } else {
+            snprintf(l2, 48, "Seller busy");
+        }
         l3[0] = '\0';
         break;
     case BLE_BUYER_CONNECTING:
@@ -669,7 +671,6 @@ static int on_verify_debug_read(uint16_t conn, const struct ble_gatt_error *erro
             uint64_t rt_price = jget_u64(json, "price_uslice");
             if (!s_rail_mpp && rt_price > 0) {
                 s_result.price_per_slice = rt_price;
-                s_result.price_per_kwh = 0; /* force recalc from new price */
                 oled_update();
                 /* Same threshold re-check as SliceRequest path: post-payment
                  * DeviceInfo read can also report a revised price. */
@@ -706,15 +707,22 @@ static int on_dsc_disc(uint16_t conn, const struct ble_gatt_error *error,
         uint16_t uuid = ble_uuid_u16(&dsc->uuid.u);
         if (uuid == 0x2902) { /* Client Characteristic Configuration Descriptor */
             ESP_LOGI(TAG, "  CCCD found: handle=%d for chr_val=%d", dsc->handle, chr_val_handle);
-            if (chr_val_handle == h_stream_offer) h_cccd_offer = dsc->handle;
-            else if (chr_val_handle == h_slice_request) h_cccd_slice_req = dsc->handle;
-            else if (chr_val_handle == h_stream_status) h_cccd_status = dsc->handle;
+            /* NOTE: ble_gattc_disc_all_dscs reports the discovery RANGE-START as
+             * chr_val_handle for every descriptor (not the owning char), so we
+             * must associate each CCCD by its own handle, not chr_val_handle.
+             * A CCCD sits immediately after its characteristic value handle. */
+            if (dsc->handle == h_stream_offer + 1) h_cccd_offer = dsc->handle;
+            else if (dsc->handle == h_slice_request + 1) h_cccd_slice_req = dsc->handle;
+            else if (dsc->handle == h_stream_status + 1) h_cccd_status = dsc->handle;
         }
     } else if (error->status == BLE_HS_EDONE) {
-        /* If descriptor discovery didn't find CCCDs, fallback to val_handle+1 */
-        if (!h_cccd_offer && h_stream_offer) h_cccd_offer = h_stream_offer + 1;
-        if (!h_cccd_slice_req && h_slice_request) h_cccd_slice_req = h_slice_request + 1;
-        if (!h_cccd_status && h_stream_status) h_cccd_status = h_stream_status + 1;
+        /* Deterministic CCCD = value-handle + 1 for this GATT layout. Forced
+         * (not just a 0-fallback) because the old chr_val_handle matching could
+         * mis-assign the offer CCCD to the LAST descriptor found (0xEE06's),
+         * leaving 0xEE02 StreamOffer unsubscribed → buyer never got the offer. */
+        if (h_stream_offer)  h_cccd_offer    = h_stream_offer + 1;
+        if (h_slice_request) h_cccd_slice_req = h_slice_request + 1;
+        if (h_stream_status) h_cccd_status   = h_stream_status + 1;
 
         ESP_LOGI(TAG, "CCCD handles: offer=%d sliceReq=%d status=%d",
                  h_cccd_offer, h_cccd_slice_req, h_cccd_status);
@@ -793,7 +801,24 @@ static int on_svc_disc(uint16_t conn, const struct ble_gatt_error *error,
 /* ---- Send StreamRequest ---- */
 
 static int s_cccd_pending = 0;
+static int s_start_sent = 0; /* guard: StreamRequest (START) sent once per session */
 static void do_write_stream_request(void); /* forward decl */
+
+/* Safety net: 003 only sends the StreamOffer after it receives the 0xEE01 START.
+ * The CCCD subscription chain (offer→sliceReq→status→START) can stall after the
+ * offer CCCD write (a later CCCD write's callback may never fire), leaving START
+ * unsent → no offer → churn. This forces START shortly after subscription begins;
+ * by then the offer (0xEE02) CCCD is already subscribed, so it's safe. */
+static void force_start_pended(void *arg1, uint32_t arg2)
+{
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    if (!s_start_sent && s_conn != BLE_HS_CONN_HANDLE_NONE &&
+        s_result.state != BLE_BUYER_STREAMING &&
+        s_result.state != BLE_BUYER_ERROR) {
+        ESP_LOGW(TAG, "CCCD chain stalled before START — forcing StreamRequest");
+        do_write_stream_request();
+    }
+}
 
 static int on_cccd_written(uint16_t conn, const struct ble_gatt_error *error,
                             struct ble_gatt_attr *attr, void *arg)
@@ -803,29 +828,25 @@ static int on_cccd_written(uint16_t conn, const struct ble_gatt_error *error,
     } else {
         ESP_LOGW(TAG, "CCCD write failed: status=%d", error->status);
     }
-    /* Chain next CCCD write, then finally StreamRequest */
-    int tag = (int)(uintptr_t)arg;
-    uint8_t next_cccd[2] = {0x01, 0x00};
-    if (tag == 1 && h_slice_request) {
-        uint16_t h = h_cccd_slice_req ? h_cccd_slice_req : h_slice_request + 1;
-        ESP_LOGI(TAG, "Subscribe sliceReq CCCD at handle %d", h);
-        ble_gattc_write_flat(s_conn, h, next_cccd, 2,
-                              on_cccd_written, (void *)(uintptr_t)2);
-    } else if (tag <= 2 && h_stream_status) {
-        uint16_t h = h_cccd_status ? h_cccd_status : h_stream_status + 1;
-        ESP_LOGI(TAG, "Subscribe status CCCD at handle %d", h);
-        ble_gattc_write_flat(s_conn, h, next_cccd, 2,
-                              on_cccd_written, (void *)(uintptr_t)3);
-    } else {
-        /* All CCCDs done — now safe to write StreamRequest */
-        do_write_stream_request();
-    }
+    /* IMPORTANT: do NOT issue another GATT write from this completion callback.
+     * On the eCandle peer, a 2nd write issued from within the 1st write's
+     * callback never reaches the server (diagnostic: only the offer CCCD write
+     * at handle 19 lands; sliceReq/status/START issued next never arrive), and
+     * the stalled procedure blocks all later writes. So we subscribe ONLY the
+     * offer (0xEE02) here, and START is sent from the deferred safety timer
+     * (force_start_pended), where no GATT procedure is pending. sliceReq/status
+     * are deferred to after the first offer for the single-slice milestone. */
+    (void)arg;
     return 0;
 }
 
 static void subscribe_notifications(void)
 {
     uint8_t cccd[2] = {0x01, 0x00};
+    s_start_sent = 0; /* new session: arm START guard + safety timer */
+    /* Arm safety timer: forces START if the CCCD chain stalls after offer. */
+    xTimerPendFunctionCall((PendedFunction_t)force_start_pended, NULL, 0,
+                           pdMS_TO_TICKS(100));
     /* Chain CCCD writes one at a time to avoid BLE_HS_EBUSY */
     uint16_t cccd_h = h_cccd_offer ? h_cccd_offer : (h_stream_offer ? h_stream_offer + 1 : 0);
     if (cccd_h) {
@@ -937,6 +958,8 @@ static int on_fallback_info_read(uint16_t conn, const struct ble_gatt_error *err
 
 static void do_write_stream_request(void)
 {
+    if (s_start_sent) return;        /* idempotent: chain + safety-timer may both call */
+    s_start_sent = 1;
     char req[256];
     int len = snprintf(req, sizeof(req),
         "{\"action\":\"stream_request\","
@@ -948,9 +971,18 @@ static void do_write_stream_request(void)
     s_result.state = BLE_BUYER_NEGOTIATING;
     ESP_LOGI(TAG, "StreamRequest (%d bytes): %s", len, req);
 
-    int rc = ble_gattc_write_flat(s_conn, h_stream_request,
-                                   req, (uint16_t)len,
-                                   on_stream_req_written, NULL);
+    s_result.dbg_start_attempts++;
+    s_result.dbg_start_handle = h_stream_request;
+    /* Use a NO-RESPONSE write (ATT Write Command) for START. A normal
+     * write-with-response (ble_gattc_write_flat) allocates a GATT procedure;
+     * on this peer the 2nd+ procedure per connection never transmits (queued,
+     * rc=0, but no data sent → ATT/supervision timeout 520, 003 never sees it).
+     * write_no_rsp queues a plain Write Command with no procedure, sidestepping
+     * that. 0xEE01 supports WRITE_NO_RSP, and 003's chr_stream_request_cb fires
+     * for it. The offer notify (0xEE02, already subscribed) is the response. */
+    int rc = ble_gattc_write_no_rsp_flat(s_conn, h_stream_request,
+                                          req, (uint16_t)len);
+    s_result.dbg_start_rc = rc;
     if (rc != 0) {
         ESP_LOGE(TAG, "StreamRequest write failed: %d", rc);
         snprintf(s_result.error, sizeof(s_result.error), "stream_req: %d", rc);
@@ -986,11 +1018,6 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
             if (s_result.price_per_slice == 0)
                 s_result.price_per_slice = jget_u64(json, "amount");
         }
-
-        /* Parse $/kWh for OLED (eCandle sends as string e.g. "0.93") */
-        char kwh_str[16] = {0};
-        jget(json, "price_per_kwh", kwh_str, sizeof(kwh_str));
-        if (kwh_str[0]) s_result.price_per_kwh = strtof(kwh_str, NULL);
 
         char pay_to[43] = {0};
         jget(json, "payTo", pay_to, sizeof(pay_to));
@@ -1174,7 +1201,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                     s_target_found = 0;
                     s_result.state = BLE_BUYER_SCANNING;
                     oled_update();
-                    struct ble_gap_disc_params rp = { .filter_duplicates = 0, .passive = 1 };
+                    struct ble_gap_disc_params rp = { .filter_duplicates = 0, .passive = 0 };
                     ble_gap_adv_stop();
                     uint8_t at2;
                     ble_hs_id_infer_auto(0, &at2);
@@ -1200,7 +1227,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 }
                 oled_update();
                 s_target_found = 0;
-                struct ble_gap_disc_params params = { .filter_duplicates = 0, .passive = 1 };
+                struct ble_gap_disc_params params = { .filter_duplicates = 0, .passive = 0 };
                 ble_gap_adv_stop();
                 uint8_t addr_type;
                 ble_hs_id_infer_auto(0, &addr_type);
@@ -1238,6 +1265,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "Disconnected (reason=%d)", event->disconnect.reason);
+        s_result.dbg_disc_reason = event->disconnect.reason;
         s_conn = BLE_HS_CONN_HANDLE_NONE;
         stop_mining();
 
@@ -1248,7 +1276,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             s_target_found = 0;
             s_result.state = BLE_BUYER_SCANNING;
             oled_update();
-            struct ble_gap_disc_params params = { .filter_duplicates = 0, .passive = 1 };
+            struct ble_gap_disc_params params = { .filter_duplicates = 0, .passive = 0 };
             ble_gap_adv_stop();
             uint8_t addr_type;
             ble_hs_id_infer_auto(0, &addr_type);
@@ -1259,7 +1287,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             ESP_LOGW(TAG, "Session interrupted, reconnecting...");
             s_target_found = 0;
             s_result.state = BLE_BUYER_SCANNING;
-            struct ble_gap_disc_params params = { .filter_duplicates = 1, .passive = 1 };
+            struct ble_gap_disc_params params = { .filter_duplicates = 1, .passive = 0 };
     oled_update();
             ble_gap_disc(BLE_OWN_ADDR_PUBLIC, SCAN_DURATION_MS, &params, gap_event, NULL);
         } else if (s_result.auto_mode) {
@@ -1272,7 +1300,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             s_target_found = 0;
             s_result.state = BLE_BUYER_SCANNING;
             oled_update();
-            struct ble_gap_disc_params p = { .filter_duplicates = 0, .passive = 1 };
+            struct ble_gap_disc_params p = { .filter_duplicates = 0, .passive = 0 };
             ble_gap_adv_stop();
             uint8_t at;
             ble_hs_id_infer_auto(0, &at);
@@ -1474,10 +1502,11 @@ esp_err_t ble_buyer_start(const char *device_name,
     hashanchor_set_paused(1);
     ESP_LOGI(TAG, "Hashanchor paused for BLE session");
 
-    /* Use passive scan for WiFi coexistence (per ESP-IDF coex example) */
+    /* Active scan: eCandle BLE name is in the SCAN RESPONSE (main adv has only
+     * mfg_data), so SCAN_REQ is required to receive the name and match it. */
     struct ble_gap_disc_params params = {
         .filter_duplicates = 1,
-        .passive = 1,    /* passive scan: no SCAN_REQ, better WiFi coexistence */
+        .passive = 0,    /* active: need scan response for the "ECandle" name */
         .itvl = 0,       /* default */
         .window = 0,     /* default */
     };
