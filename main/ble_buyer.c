@@ -1108,6 +1108,8 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
              * price, staying on one connection (no disconnect churn). */
             if (s_result.price_per_slice > s_result.threshold) {
                 mpp_pause();                 /* too expensive → STOP / stay paused */
+                oled_update();               /* refresh each offer so the TOO HIGH
+                                              * price tracks the live price curve */
             } else if (s_buy_paused) {
                 mpp_resume();                /* price dropped → RESUME buying */
             } else {

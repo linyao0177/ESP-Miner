@@ -10,6 +10,7 @@
 #include "display.h"
 #include "connect.h"
 #include "esp_timer.h"
+#include "ble_buyer.h"
 
 typedef enum {
     SCR_SELF_TEST,
@@ -705,6 +706,19 @@ static void screen_update_cb(lv_timer_t * timer)
         }
 
         lv_display_trigger_activity(NULL);
+        return;
+    }
+
+    /* Pin the BLE-buy screen while the energy-buy demo is active (auto_mode):
+     * don't let the carousel rotate away from it. Without this the OLED drifts
+     * to the AxeOS stats screens during a sustained TOO HIGH/skip window (when
+     * oled_update isn't being called every tick). */
+    const ble_buyer_result_t *bb = ble_buyer_get_result();
+    if (bb && bb->auto_mode) {
+        if (get_current_screen() != SCR_BLE_BUY) {
+            screen_show(SCR_BLE_BUY);
+        }
+        current_screen_time_ms = 0;
         return;
     }
 
