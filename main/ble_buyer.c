@@ -197,7 +197,13 @@ static void oled_update(void)
             snprintf(l3, 48, "Cum $%.4f", cum_usd);
         } else {
             snprintf(l1, 48, "MINING $%.2f/kWh", slice_kwh);
-            snprintf(l2, 48, "Slice #%lu", (unsigned long)s_result.slices_paid);
+            /* slices_paid is 0 for the first ~5s of a buying window (resumed, no
+             * slice signed yet) — show "Buying..." instead of a "Slice #0" that
+             * has no matching voucher on the page. First voucher → "Slice #1". */
+            if (s_result.slices_paid > 0)
+                snprintf(l2, 48, "Slice #%lu", (unsigned long)s_result.slices_paid);
+            else
+                snprintf(l2, 48, "Buying...");
             snprintf(l3, 48, "Cum $%.4f", cum_usd);
         }
         break;
