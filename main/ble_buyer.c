@@ -99,6 +99,7 @@ static char     s_channel_id_hex[67] = {0}; /* "0x"+64 hex, for change-detect + 
 static int      s_have_channel = 0;         /* 1 once a channelId has been received */
 static uint64_t s_cumulative = 0;           /* running cumulative µUSDC for current channel */
 static int      s_buy_paused = 0;           /* path B: connected but skipping (price > threshold) */
+static uint64_t s_last_slice_price = 0;     /* µUSDC actually paid for the last signed slice (OLED MINING price, fixed per slice) */
 
 /* Forward decls */
 static int gap_event(struct ble_gap_event *event, void *arg);
@@ -161,6 +162,11 @@ static void oled_update(void)
     /* MPP channel cumulative (USDC) — the core MPP story line; falls back to the
      * session total for the legacy/Circle rail. */
     double cum_usd = (double)(s_rail_mpp ? s_cumulative : s_result.total_paid) / 1000000.0;
+    /* MINING price = the price actually paid for the last slice (fixed until the
+     * next slice), NOT the 2s live quote — so a given Slice #N never shows a
+     * shifting price. Falls back to the live quote before the window's 1st slice. */
+    double slice_kwh = (double)(s_last_slice_price ? s_last_slice_price
+                                : s_result.price_per_slice) / 1000000.0 / 0.0000417;
     l3[0] = '\0';
 
     switch (s_result.state) {
@@ -190,7 +196,7 @@ static void oled_update(void)
             snprintf(l2, 48, "$%.2f/kWh TOO HIGH", price_kwh);
             snprintf(l3, 48, "Cum $%.4f", cum_usd);
         } else {
-            snprintf(l1, 48, "MINING $%.2f/kWh", price_kwh);
+            snprintf(l1, 48, "MINING $%.2f/kWh", slice_kwh);
             snprintf(l2, 48, "Slice #%lu", (unsigned long)s_result.slices_paid);
             snprintf(l3, 48, "Cum $%.4f", cum_usd);
         }
@@ -505,6 +511,8 @@ static void sign_and_send_slice_mpp(const char *slice_json)
 
     s_result.slices_paid++;
     s_result.total_paid += delta_micro;
+    s_last_slice_price = delta_micro;  /* OLED MINING shows this slice's paid price,
+                                        * fixed until the next slice (not the 2s live quote). */
     oled_update();
     ESP_LOGI(TAG, "MPP window slice #%" PRIu32 " paid, cum=%" PRIu64,
              s_result.slices_paid, s_cumulative);
