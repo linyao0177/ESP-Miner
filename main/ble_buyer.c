@@ -98,6 +98,7 @@ static uint8_t  s_channel_id[32] = {0};     /* StreamChannel id (from offer.extr
 static char     s_channel_id_hex[67] = {0}; /* "0x"+64 hex, for change-detect + wrapper */
 static int      s_have_channel = 0;         /* 1 once a channelId has been received */
 static uint64_t s_cumulative = 0;           /* running cumulative µUSDC for current channel */
+static int      s_buy_paused = 0;           /* path B: connected but skipping (price > threshold) */
 
 /* Forward decls */
 static int gap_event(struct ble_gap_event *event, void *arg);
@@ -154,59 +155,57 @@ static void oled_update(void)
 {
     char l1[48], l2[48], l3[48];
 
-    /* $/kWh = (price_uslice / 1e6) / 0.0000417 — same hardcoded constant as the
-     * demo Payment Log so OLED and demo always agree. (slice_seconds=10 is the
-     * narrative; build21- earlier cached an eCandle-reported string that could
-     * go stale across WAITING.) */
+    /* $/kWh = (price_uslice / 1e6) / 0.0000417 — same constant as the demo page
+     * (which uses the voucher delta_micro), so OLED and page agree byte-for-byte. */
     double price_kwh = (double)s_result.price_per_slice / 1000000.0 / 0.0000417;
-    double paid_usd = (double)s_result.total_paid / 1000000.0;
+    /* MPP channel cumulative (USDC) — the core MPP story line; falls back to the
+     * session total for the legacy/Circle rail. */
+    double cum_usd = (double)(s_rail_mpp ? s_cumulative : s_result.total_paid) / 1000000.0;
+    l3[0] = '\0';
 
     switch (s_result.state) {
     case BLE_BUYER_SCANNING:
         snprintf(l1, 48, "Scanning...");
         snprintf(l2, 48, "Max $%.2f/kWh", (double)s_result.threshold * 24.0 / 1000.0);
-        l3[0] = '\0';
         break;
     case BLE_BUYER_WAITING:
-        snprintf(l1, 48, "%s", s_result.seller_name);
-        if (s_adv_price > s_result.threshold) {
-            snprintf(l2, 48, "$%.2f/kWh TOO HIGH", price_kwh);
-        } else {
+        snprintf(l1, 48, "%s", s_result.seller_name[0] ? s_result.seller_name : "ECandle");
+        if (s_adv_price > 0 && s_adv_price <= s_result.threshold)
             snprintf(l2, 48, "Seller busy");
-        }
-        l3[0] = '\0';
+        else
+            snprintf(l2, 48, "$%.2f/kWh TOO HIGH", price_kwh);
         break;
     case BLE_BUYER_CONNECTING:
     case BLE_BUYER_DISCOVERING:
     case BLE_BUYER_READING_INFO:
     case BLE_BUYER_NEGOTIATING:
-        snprintf(l1, 48, "Connecting %s", s_result.seller_name);
+        snprintf(l1, 48, "Connecting...");
         snprintf(l2, 48, "$%.2f/kWh", price_kwh);
-        l3[0] = '\0';
         break;
-    case BLE_BUYER_STREAMING: {
-        double slice_usd = (double)s_result.price_per_slice / 1000000.0;
-        snprintf(l1, 48, "MINING $%.2f/kWh", price_kwh);
-        snprintf(l2, 48, "Slice %lu/%lu",
-                 (unsigned long)s_result.slices_paid,
-                 (unsigned long)s_result.max_slices);
-        snprintf(l3, 48, "$%.6f/slice", slice_usd);
+    case BLE_BUYER_STREAMING:
+        if (s_buy_paused) {
+            /* Path B: connected but skipping (price too high) — no reconnect,
+             * just the text flips. slice# is 0 this window until price drops. */
+            snprintf(l1, 48, "%s", s_result.seller_name[0] ? s_result.seller_name : "ECandle");
+            snprintf(l2, 48, "$%.2f/kWh TOO HIGH", price_kwh);
+            snprintf(l3, 48, "Cum $%.4f", cum_usd);
+        } else {
+            snprintf(l1, 48, "MINING $%.2f/kWh", price_kwh);
+            snprintf(l2, 48, "Slice #%lu", (unsigned long)s_result.slices_paid);
+            snprintf(l3, 48, "Cum $%.4f", cum_usd);
+        }
         break;
-    }
     case BLE_BUYER_DECIDING:
-        snprintf(l1, 48, "Session #%lu done", (unsigned long)s_result.total_sessions);
-        snprintf(l2, 48, "$%.6f total", paid_usd);
-        snprintf(l3, 48, "Checking price...");
+        snprintf(l1, 48, "Cum $%.4f", cum_usd);
+        snprintf(l2, 48, "Checking price...");
         break;
     case BLE_BUYER_COMPLETE:
-        snprintf(l1, 48, "Complete");
-        snprintf(l2, 48, "%lu sessions", (unsigned long)s_result.total_sessions);
-        snprintf(l3, 48, "$%.6f total", paid_usd);
+        snprintf(l1, 48, "Stopped");
+        snprintf(l2, 48, "Cum $%.4f", cum_usd);
         break;
     default:
         snprintf(l1, 48, "BLE Energy Buy");
         snprintf(l2, 48, "Idle");
-        l3[0] = '\0';
     }
 
     screen_ble_buy_update(l1, l2, l3[0] ? l3 : NULL);
@@ -347,6 +346,42 @@ static void stop_mining(void)
     axeos_patch("{\"frequency\":0,\"autofanspeed\":0,\"fanspeed\":0}");
 }
 
+/* ---- Path B: pause/resume the stream in place (no BLE disconnect) ----
+ * When the live price rises above threshold we send a 1-byte STOP (0x00) on
+ * 0xEE01 — 003 stops billing (no more 0xEE03) but keeps the BLE link up — and
+ * stop the miner. When the price drops back we send a RESUME (byte != 0x00;
+ * 0x02) — 003 resumes 5s SliceRequests — and restart the miner. Staying on one
+ * connection removes the scan/connect churn (OLED never falls back to SCANNING,
+ * fan toggles cleanly) and makes the per-buying-window slice# meaningful. The
+ * channel cumulative is untouched across pauses. */
+static void mpp_pause(void)
+{
+    if (s_buy_paused) return;
+    uint8_t stop = 0x00;
+    if (s_conn != BLE_HS_CONN_HANDLE_NONE && h_stream_request)
+        ble_gattc_write_no_rsp_flat(s_conn, h_stream_request, &stop, 1);
+    s_buy_paused = 1;
+    s_result.slices_paid = 0;        /* buying window ended; next window restarts at 1 */
+    stop_mining();
+    oled_update();
+    ESP_LOGI(TAG, "Path B PAUSE: price %" PRIu64 " > thr %" PRIu64,
+             s_result.price_per_slice, s_result.threshold);
+}
+
+static void mpp_resume(void)
+{
+    if (!s_buy_paused) return;
+    uint8_t go = 0x02;               /* any non-zero byte = RESUME (003 streaming_start) */
+    if (s_conn != BLE_HS_CONN_HANDLE_NONE && h_stream_request)
+        ble_gattc_write_no_rsp_flat(s_conn, h_stream_request, &go, 1);
+    s_buy_paused = 0;
+    s_result.slices_paid = 0;        /* new buying window: slice# counts from 1 */
+    start_mining();
+    oled_update();
+    ESP_LOGI(TAG, "Path B RESUME: price %" PRIu64 " <= thr %" PRIu64,
+             s_result.price_per_slice, s_result.threshold);
+}
+
 /* Resume hashanchor when BLE session ends (any reason) */
 static void session_ended(void)
 {
@@ -403,26 +438,19 @@ static void sign_and_send_slice_mpp(const char *slice_json)
      * MPP 0xEE03 SliceRequest carries no independent price (pure trigger). */
     uint64_t delta_micro = s_result.price_per_slice;
 
-    /* Mid-stream threshold re-check: over-price → stop + request close (close is
-     * executed on-chain by cloud). Mirrors the Circle path's guard. */
+    /* Path B mid-stream guard: price too high → pause in place (no disconnect),
+     * don't sign. The offer handler normally pauses first, but the price can
+     * rise between the last offer and this 0xEE03 trigger — guard here too. */
     if (s_result.auto_mode && delta_micro > s_result.threshold) {
-        ESP_LOGW(TAG, "MPP mid-stream price %" PRIu64 " > threshold %" PRIu64
-                 ", aborting session", delta_micro, s_result.threshold);
-        snprintf(s_result.error, sizeof(s_result.error),
-                 "mid-stream price %" PRIu64 " > thr %" PRIu64,
-                 delta_micro, s_result.threshold);
-        s_result.state = BLE_BUYER_DECIDING;
-        ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+        mpp_pause();
         return;
     }
+    if (s_buy_paused) return;   /* paused: ignore any stray 0xEE03 */
 
-    /* slice_id: prefer seller-provided, else local counter. */
-    uint32_t slice_id = s_result.slices_paid;
-    if (slice_json) {
-        char buf[20] = {0};
-        if (jget(slice_json, "slice_id", buf, sizeof(buf)) == 0 && buf[0])
-            slice_id = (uint32_t)atoi(buf);
-    }
+    /* Per-buying-window slice#: 1-based, restarts at 1 on each RESUME
+     * (slices_paid is zeroed on pause/resume). cum stays monotonic per channel. */
+    uint32_t slice_id = s_result.slices_paid + 1;
+    (void)slice_json;           /* 003's 0xEE03 carries no independent slice_id */
 
     /* Accumulate: cumulativeAmount is monotonic per channel. */
     s_cumulative += delta_micro;
@@ -478,14 +506,10 @@ static void sign_and_send_slice_mpp(const char *slice_json)
     s_result.slices_paid++;
     s_result.total_paid += delta_micro;
     oled_update();
-    ESP_LOGI(TAG, "MPP slice #%" PRIu32 "/%" PRIu32 " paid, cum=%" PRIu64,
-             s_result.slices_paid, s_result.max_slices, s_cumulative);
-
-    /* Reserve last 2 slices for ESP32 power (same as Circle path). */
-    if (s_result.slices_paid >= s_result.max_slices - 2 && s_result.mining_active) {
-        ESP_LOGW(TAG, "Approaching max slices — stopping BM1370 to reserve ESP32 power");
-        stop_mining();
-    }
+    ESP_LOGI(TAG, "MPP window slice #%" PRIu32 " paid, cum=%" PRIu64,
+             s_result.slices_paid, s_cumulative);
+    /* Path B: continuous buy — no max_slices cap, no energy-reserve early-stop.
+     * Buying only stops when the price rises above threshold (mpp_pause). */
 }
 
 /* ---- Sign a slice payment and write to eCandle ---- */
@@ -1063,11 +1087,26 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
             return;
         }
 
-        /* Send first SlicePayment immediately */
         s_result.state = BLE_BUYER_STREAMING;
-        sign_and_send_slice(NULL);
+        if (s_rail_mpp) {
+            /* Path B: the offer is the price source + buy/pause control; the 5s
+             * 0xEE03 SliceRequest drives signing. Decide buy vs skip by the live
+             * price, staying on one connection (no disconnect churn). */
+            if (s_result.price_per_slice > s_result.threshold) {
+                mpp_pause();                 /* too expensive → STOP / stay paused */
+            } else if (s_buy_paused) {
+                mpp_resume();                /* price dropped → RESUME buying */
+            } else {
+                start_mining();              /* first offer, price OK → buy */
+                s_result.error[0] = '\0';
                 oled_update();
-        start_mining();
+            }
+        } else {
+            /* Circle/legacy: sign the first slice immediately, then mine. */
+            sign_and_send_slice(NULL);
+            oled_update();
+            start_mining();
+        }
 
     } else if (attr_handle == h_slice_request) {
         /* SliceRequest: sign and pay within 3 seconds */
@@ -1078,7 +1117,9 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
             return;
         }
 
-        if (s_result.slices_paid >= s_result.max_slices) {
+        /* MPP (path B): continuous buy, no per-session cap — only price gates
+         * (mpp_pause/resume). Circle/legacy: keep the max_slices cap. */
+        if (!s_rail_mpp && s_result.slices_paid >= s_result.max_slices) {
             ESP_LOGI(TAG, "Max slices reached, not paying");
             return;
         }
@@ -1245,6 +1286,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (event->connect.status == 0) {
             s_conn = event->connect.conn_handle;
             ESP_LOGI(TAG, "Connected (handle=%d)", s_conn);
+            s_buy_paused = 0;        /* path B: fresh connection starts un-paused */
 
             /* MTU 512: SlicePayment JSON is ~480 bytes, needs MTU > 480 */
             ble_att_set_preferred_mtu(512);
