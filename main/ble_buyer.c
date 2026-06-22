@@ -194,7 +194,7 @@ static void oled_update(void)
              * just the text flips. slice# is 0 this window until price drops. */
             snprintf(l1, 48, "%s", s_result.seller_name[0] ? s_result.seller_name : "ECandle");
             snprintf(l2, 48, "$%.2f/kWh TOO HIGH", price_kwh);
-            snprintf(l3, 48, "Cum $%.4f", cum_usd);
+            snprintf(l3, 48, "Cum $%.6f", cum_usd);
         } else {
             snprintf(l1, 48, "MINING $%.2f/kWh", slice_kwh);
             /* slices_paid is 0 for the first ~5s of a buying window (resumed, no
@@ -204,16 +204,16 @@ static void oled_update(void)
                 snprintf(l2, 48, "Slice #%lu", (unsigned long)s_result.slices_paid);
             else
                 snprintf(l2, 48, "Buying...");
-            snprintf(l3, 48, "Cum $%.4f", cum_usd);
+            snprintf(l3, 48, "Cum $%.6f", cum_usd);
         }
         break;
     case BLE_BUYER_DECIDING:
-        snprintf(l1, 48, "Cum $%.4f", cum_usd);
+        snprintf(l1, 48, "Cum $%.6f", cum_usd);
         snprintf(l2, 48, "Checking price...");
         break;
     case BLE_BUYER_COMPLETE:
         snprintf(l1, 48, "Stopped");
-        snprintf(l2, 48, "Cum $%.4f", cum_usd);
+        snprintf(l2, 48, "Cum $%.6f", cum_usd);
         break;
     default:
         snprintf(l1, 48, "BLE Energy Buy");
