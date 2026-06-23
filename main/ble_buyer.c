@@ -570,12 +570,13 @@ static void sign_and_send_slice_solana(const char *slice_json)
         return;
     }
 
-    /* Single price source = offer.amount (mirrored into price_per_slice; also
-     * the value baked into M.amount, which field-verify re-checks below). Path B
-     * mid-stream guard: price rose above threshold between the offer and this
-     * 0xEE03 → pause in place (no disconnect), don't sign. */
-    uint64_t amount = s_result.price_per_slice;
-    if (s_result.auto_mode && amount > s_result.threshold) {
+    /* Path B mid-stream visual/fan guard: if the LIVE offer price (003's 2s
+     * tariff) rose above threshold between the offer and this 0xEE03, pause in
+     * place (stop mining, TOO HIGH). NOTE: the actual SIGNED amount = M.amount
+     * (read after decode below), NOT this async offer tariff — the offer price
+     * only drives the buy/stop visual + fan, not the signed value. (Comparing
+     * M.amount == a 2s-stale offer tick caused silent field-verify rejects.) */
+    if (s_result.auto_mode && s_result.price_per_slice > s_result.threshold) {
         mpp_pause();                /* path B is rail-neutral: 1-byte STOP on 0xEE01 */
         return;
     }
@@ -604,6 +605,21 @@ static void sign_and_send_slice_solana(const char *slice_json)
         ESP_LOGE(TAG, "solana M base64 decode failed");
         snprintf(s_result.error, sizeof(s_result.error), "sol b64");
         return;
+    }
+
+    /* Price single-truth: the SIGNED amount = M.amount (the value cloud baked
+     * into the canonical message), NOT the async offer tariff. Read it from M
+     * (OFF_AMOUNT, u64 LE) and self-custody-gate it ≤ buyer threshold (don't
+     * overpay beyond my max — the real protection; an exact-match to a 2s-stale
+     * offer tick was causing silent field-verify rejects). All downstream uses
+     * (field-verify .amount, 0xEE04, OLED, accounting) are this M.amount. */
+    uint64_t amount = 0;
+    for (int i = 0; i < 8; i++)
+        amount |= (uint64_t)M[BOAT_SOL_X402_OFF_AMOUNT + i] << (8 * i);
+    if (s_result.auto_mode && amount > s_result.threshold) {
+        ESP_LOGW(TAG, "solana M.amount %" PRIu64 " > threshold %" PRIu64 " — skip slice (no overpay)",
+                 amount, s_result.threshold);
+        return;                     /* don't overpay beyond threshold (skip, no pause) */
     }
 
     /* msg_ref = SHA256(M)[:8] as hex (16 chars) — cloud's cache key, computed
@@ -1352,9 +1368,9 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
             return;
         }
 
-        /* MPP (path B): continuous buy, no per-session cap — only price gates
-         * (mpp_pause/resume). Circle/legacy: keep the max_slices cap. */
-        if (!s_rail_mpp && s_result.slices_paid >= s_result.max_slices) {
+        /* MPP + Solana (path B): continuous buy, no per-session cap — only price
+         * gates (mpp_pause/resume). Circle/legacy: keep the max_slices cap. */
+        if (!s_rail_mpp && !s_rail_solana && s_result.slices_paid >= s_result.max_slices) {
             ESP_LOGI(TAG, "Max slices reached, not paying");
             return;
         }
@@ -1742,9 +1758,15 @@ esp_err_t ble_buyer_start(const char *device_name,
                            uint32_t slice_seconds)
 {
     if (!s_kp) return ESP_ERR_INVALID_STATE;
+    /* Override an active session (e.g. to switch rail) instead of rejecting:
+     * cancel the running auto-loop/connection, then fall through to restart.
+     * (The demo POSTs {rail:"solana-x402"} to override the NVS-auto-resumed MPP
+     * session — without this it returned 409 and couldn't switch rails.) */
     if (s_result.state >= BLE_BUYER_SCANNING &&
-        s_result.state <= BLE_BUYER_STREAMING)
-        return ESP_ERR_INVALID_STATE;
+        s_result.state <= BLE_BUYER_STREAMING) {
+        ESP_LOGI(TAG, "ble_buyer_start: overriding active session (state=%d)", (int)s_result.state);
+        ble_buyer_cancel();
+    }
 
     /* Clean up any stale BLE state from prior session */
     ble_gap_disc_cancel();
