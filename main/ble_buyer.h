@@ -85,6 +85,11 @@ const ble_buyer_result_t *ble_buyer_get_result(void);
  * Pre-provision this in cloud before opening the StreamChannel (step 0). */
 const char *ble_buyer_signer_address(void);
 
+/* Device's Solana address (base58 of the ed25519 pubkey) = owner account in the
+ * Solana x402 message. Exposed via /api/boat for the cloud worker (real owner
+ * for mainnet, replacing the devnet placeholder). */
+const char *ble_buyer_solana_address(void);
+
 /* Cancel ongoing session / auto loop */
 void ble_buyer_cancel(void);
 
@@ -103,6 +108,7 @@ static inline esp_err_t ble_buyer_start(const char *n, uint32_t m, uint32_t s) {
 static inline void ble_buyer_set_rail_solana(int on) {}
 static inline const void *ble_buyer_get_result(void) { return NULL; }
 static inline const char *ble_buyer_signer_address(void) { return ""; }
+static inline const char *ble_buyer_solana_address(void) { return ""; }
 static inline void ble_buyer_cancel(void) {}
 static inline esp_err_t ble_buyer_resume_if_persisted(void) { return ESP_OK; }
 static inline void boat_auto_clear(void) {}

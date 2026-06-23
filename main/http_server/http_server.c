@@ -1514,6 +1514,11 @@ static esp_err_t GET_ble_buy_status(httpd_req_t *req)
         const char *signer = ble_buyer_signer_address();
         if (signer && signer[0])
             n += snprintf(json + n, 1024 - n, ",\"signer_address\":\"%s\"", signer);
+        /* Solana owner address (base58 ed25519) — cloud uses this device's real
+         * pubkey as M's owner for the Solana x402 rail (mainnet/real-machine). */
+        const char *sol_addr = ble_buyer_solana_address();
+        if (sol_addr && sol_addr[0])
+            n += snprintf(json + n, 1024 - n, ",\"solana_address\":\"%s\"", sol_addr);
     }
     n += snprintf(json + n, 1024 - n,
         ",\"write_rc\":%d,\"write_len\":%d,\"mtu\":%d"

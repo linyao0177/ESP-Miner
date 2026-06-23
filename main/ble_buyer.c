@@ -1828,6 +1828,18 @@ const char *ble_buyer_signer_address(void)
     return s_kp ? s_kp->eth_addr_hex : "";
 }
 
+/* Device's Solana address = base58(ed25519_pk), the owner/authority account in
+ * the Solana x402 message M. Exposed via /api/boat so the cloud worker can use
+ * THIS device's real pubkey as M's owner (replacing the devnet placeholder for
+ * the mainnet/real-machine demo). Cached after first call (keypair is fixed). */
+const char *ble_buyer_solana_address(void)
+{
+    static char s_sol_addr[48] = {0};
+    if (!s_sol_addr[0] && s_kp)
+        boat_sol_address(s_kp, s_sol_addr, sizeof(s_sol_addr));
+    return s_sol_addr;
+}
+
 void ble_buyer_cancel(void)
 {
     if (s_auto_timer) xTimerStop(s_auto_timer, 0);
