@@ -90,6 +90,12 @@ const char *ble_buyer_signer_address(void);
  * for mainnet, replacing the devnet placeholder). */
 const char *ble_buyer_solana_address(void);
 
+/* Solana slice-path diagnostics (string for /api/boat/buy): "ee03=N,step=N,vret=N".
+ * step: 1=entered 2=past-pause 3=parsed 4=decoded 5=verified 6=signed 7=written;
+ * negatives = failed there (-2 paused -3 parse -4 decode -5 overpay -6 verify-rej
+ * -7 sign -8 write). ee03 = 0xEE03s that reached the solana handler. */
+const char *ble_buyer_solana_diag(void);
+
 /* Cancel ongoing session / auto loop */
 void ble_buyer_cancel(void);
 
@@ -109,6 +115,7 @@ static inline void ble_buyer_set_rail_solana(int on) {}
 static inline const void *ble_buyer_get_result(void) { return NULL; }
 static inline const char *ble_buyer_signer_address(void) { return ""; }
 static inline const char *ble_buyer_solana_address(void) { return ""; }
+static inline const char *ble_buyer_solana_diag(void) { return ""; }
 static inline void ble_buyer_cancel(void) {}
 static inline esp_err_t ble_buyer_resume_if_persisted(void) { return ESP_OK; }
 static inline void boat_auto_clear(void) {}

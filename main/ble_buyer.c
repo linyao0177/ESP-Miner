@@ -130,6 +130,17 @@ static uint8_t  s_sol_mint[32] = {0};       /* USDC mint (offer.asset/mint, base
 static uint8_t  s_sol_pay_to[32] = {0};     /* seller owner pubkey (offer.payTo, base58-decoded) */
 static int      s_sol_have_params = 0;      /* 1 once mint+payTo decoded for this session */
 static int      s_sol_pubkey_sent = 0;      /* per-connection: buyer pubkey sent on first START */
+/* Remote diagnostics (exposed via /api/boat/buy) — pin where the solana slice
+ * path stops without serial access. sol_step: 1=entered 2=past-pause 3=parsed
+ * msg_b64 4=decoded-M 5=past-verify 6=signed 7=written; negatives = failed at:
+ * -1 no-params -2 paused -3 msg_b64-parse -4 base64-decode -5 amount>thr
+ * -6 field-verify-REJECT -7 ed25519-sign -8 BLE-write. sol_ee03 = count of
+ * 0xEE03 SliceRequests that reached the solana handler. */
+static uint32_t s_sol_ee03 = 0;
+static int      s_sol_step = 0;
+static int      s_sol_verify_ret = 0;       /* last boat_sol_x402_field_verify return code */
+static int      s_sol_last_len = 0;         /* byte length of the last 0xEE03 slice_json received */
+static int      s_sol_pat_found = -1;       /* 1 if "msg_b64":" pattern found in last 0xEE03, else 0 */
 
 /* Forward decls */
 static int gap_event(struct ble_gap_event *event, void *arg);
@@ -564,9 +575,14 @@ static void sign_and_send_slice_mpp(const char *slice_json)
  * the tx from M + this sig and submits to PayAI. */
 static void sign_and_send_slice_solana(const char *slice_json)
 {
+    s_sol_ee03++;                   /* a 0xEE03 reached the solana handler */
+    s_sol_step = 1;
+    s_sol_last_len = slice_json ? (int)strlen(slice_json) : -1;
+    s_sol_pat_found = slice_json && strstr(slice_json, "\"msg_b64\":\"") ? 1 : 0;
     if (!s_sol_have_params) {
         ESP_LOGW(TAG, "solana slice without params (mint/payTo) — offer incomplete");
         snprintf(s_result.error, sizeof(s_result.error), "sol: no params");
+        s_sol_step = -1;
         return;
     }
 
@@ -577,10 +593,12 @@ static void sign_and_send_slice_solana(const char *slice_json)
      * only drives the buy/stop visual + fan, not the signed value. (Comparing
      * M.amount == a 2s-stale offer tick caused silent field-verify rejects.) */
     if (s_result.auto_mode && s_result.price_per_slice > s_result.threshold) {
+        s_sol_step = -2;
         mpp_pause();                /* path B is rail-neutral: 1-byte STOP on 0xEE01 */
         return;
     }
-    if (s_buy_paused) return;       /* paused: ignore any stray 0xEE03 */
+    if (s_buy_paused) { s_sol_step = -2; return; }  /* paused: ignore stray 0xEE03 */
+    s_sol_step = 2;
 
     /* 003's per-slice counter — echoed back so cloud reconciles accounting.
      * (The OLED keeps its own per-window slices_paid; these are decoupled.) */
@@ -593,10 +611,16 @@ static void sign_and_send_slice_solana(const char *slice_json)
 
     /* Extract + base64-decode the canonical message M (cloud-built, opaque). */
     static char m_b64[640];
-    if (!jget(slice_json, "msg_b64", m_b64, sizeof(m_b64)) || !m_b64[0]) {
+    /* jget returns 0 on success (NOT non-zero) — check != 0 for failure.
+     * (The earlier `!jget(...)` was inverted: it treated success(0) as failure,
+     * so every slice silently returned here at step -3. Same 0=success gotcha
+     * as boat_base58_encode.) */
+    if (jget(slice_json, "msg_b64", m_b64, sizeof(m_b64)) != 0 || !m_b64[0]) {
         ESP_LOGW(TAG, "solana 0xEE03 missing msg_b64");
+        s_sol_step = -3;
         return;
     }
+    s_sol_step = 3;
     static uint8_t M[400];          /* canonical 3-ix M is 339B; headroom for layout */
     size_t m_len = 0;
     if (mbedtls_base64_decode(M, sizeof(M), &m_len,
@@ -604,8 +628,10 @@ static void sign_and_send_slice_solana(const char *slice_json)
         m_len == 0) {
         ESP_LOGE(TAG, "solana M base64 decode failed");
         snprintf(s_result.error, sizeof(s_result.error), "sol b64");
+        s_sol_step = -4;
         return;
     }
+    s_sol_step = 4;
 
     /* Price single-truth: the SIGNED amount = M.amount (the value cloud baked
      * into the canonical message), NOT the async offer tariff. Read it from M
@@ -619,6 +645,7 @@ static void sign_and_send_slice_solana(const char *slice_json)
     if (s_result.auto_mode && amount > s_result.threshold) {
         ESP_LOGW(TAG, "solana M.amount %" PRIu64 " > threshold %" PRIu64 " — skip slice (no overpay)",
                  amount, s_result.threshold);
+        s_sol_step = -5;
         return;                     /* don't overpay beyond threshold (skip, no pause) */
     }
 
@@ -643,11 +670,14 @@ static void sign_and_send_slice_solana(const char *slice_json)
         .off_dst_ata = BOAT_SOL_X402_OFF_DST_ATA,
         .off_owner   = BOAT_SOL_X402_OFF_OWNER,
     };
-    if (boat_sol_x402_field_verify(M, m_len, &f) != BOAT_OK) {
-        ESP_LOGE(TAG, "solana field-verify REJECTED (amount/mint/payTo/owner mismatch)");
-        snprintf(s_result.error, sizeof(s_result.error), "sol verify rejected");
+    s_sol_verify_ret = boat_sol_x402_field_verify(M, m_len, &f);
+    if (s_sol_verify_ret != BOAT_OK) {
+        ESP_LOGE(TAG, "solana field-verify REJECTED ret=%d (amount/mint/payTo/owner)", s_sol_verify_ret);
+        snprintf(s_result.error, sizeof(s_result.error), "sol verify rej %d", s_sol_verify_ret);
+        s_sol_step = -6;
         return;                     /* never sign a message we couldn't verify */
     }
+    s_sol_step = 5;
 
     /* ed25519-sign the exact M bytes (no SHA-256 pre-hash — ed25519 hashes
      * internally; this is the same byte string cloud will re-use). */
@@ -657,8 +687,10 @@ static void sign_and_send_slice_solana(const char *slice_json)
         ESP_LOGE(TAG, "boat_ed25519_sign failed: %d", err);
         snprintf(s_result.error, sizeof(s_result.error), "sol sign: %d", err);
         s_result.state = BLE_BUYER_ERROR;
+        s_sol_step = -7;
         return;
     }
+    s_sol_step = 6;
     char sig_b58[96];
     boat_base58_encode(sig, 64, sig_b58, sizeof(sig_b58));
 
@@ -676,8 +708,10 @@ static void sign_and_send_slice_solana(const char *slice_json)
         ESP_LOGE(TAG, "solana BLE write failed: %d (len=%d)", rc, len);
         snprintf(s_result.error, sizeof(s_result.error), "write:%d len=%d", rc, len);
         s_result.state = BLE_BUYER_ERROR;
+        s_sol_step = -8;
         return;
     }
+    s_sol_step = 7;
 
     s_result.slices_paid++;
     s_result.total_paid += amount;
@@ -1860,6 +1894,17 @@ const char *ble_buyer_solana_address(void)
     if (!s_sol_addr[0] && s_kp)
         boat_sol_address(s_kp, s_sol_addr, sizeof(s_sol_addr));
     return s_sol_addr;
+}
+
+/* Solana slice-path diagnostics for /api/boat/buy: where the per-slice path
+ * stops (see s_sol_step legend) + how many 0xEE03 reached the solana handler. */
+const char *ble_buyer_solana_diag(void)
+{
+    static char buf[80];
+    snprintf(buf, sizeof(buf), "ee03=%lu,step=%d,vret=%d,len=%d,pat=%d",
+             (unsigned long)s_sol_ee03, s_sol_step, s_sol_verify_ret,
+             s_sol_last_len, s_sol_pat_found);
+    return buf;
 }
 
 void ble_buyer_cancel(void)

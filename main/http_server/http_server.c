@@ -1519,6 +1519,8 @@ static esp_err_t GET_ble_buy_status(httpd_req_t *req)
         const char *sol_addr = ble_buyer_solana_address();
         if (sol_addr && sol_addr[0])
             n += snprintf(json + n, 1024 - n, ",\"solana_address\":\"%s\"", sol_addr);
+        /* Solana slice-path diagnostics (where the per-slice path stops). */
+        n += snprintf(json + n, 1024 - n, ",\"sol_diag\":\"%s\"", ble_buyer_solana_diag());
     }
     n += snprintf(json + n, 1024 - n,
         ",\"write_rc\":%d,\"write_len\":%d,\"mtu\":%d"
