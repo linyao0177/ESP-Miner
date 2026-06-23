@@ -18,6 +18,13 @@
 #include "boat_mpp.h"
 #include "boat_pay.h"
 #include "boat_pal.h"
+#include "boat_solana.h"        /* Solana x402: boat_sol_x402_field_verify + _fields_t,
+                                 * boat_sol_address, boat_base58_{encode,decode},
+                                 * boat_sol_derive_ata, BOAT_SOL_X402_OFF_* (boat-mwr
+                                 * feat/solana-x402-buyer). boat_ed25519_sign /
+                                 * boat_crypto_init are in boat_crypto.h (above). */
+#include "mbedtls/base64.h"     /* mbedtls_base64_decode — decode canonical message M */
+#include "mbedtls/sha256.h"     /* mbedtls_sha256 — msg_ref = SHA256(M)[:8] */
 #include "hashanchor.h"
 #include "display.h"
 #include "nvs_config.h"
@@ -100,6 +107,29 @@ static int      s_have_channel = 0;         /* 1 once a channelId has been recei
 static uint64_t s_cumulative = 0;           /* running cumulative µUSDC for current channel */
 static int      s_buy_paused = 0;           /* path B: connected but skipping (price > threshold) */
 static uint64_t s_last_slice_price = 0;     /* µUSDC actually paid for the last signed slice (OLED MINING price, fixed per slice) */
+
+/* ---- Solana x402 rail (per-slice SPL TransferChecked, no channel) ----
+ * Additive: selected by rail=="solana-x402". Architecture (1a, wire-contract
+ * §2 + cloud/solana-canonical-m-spec.md): cloud builds the canonical 3-ix
+ * message M ([ComputeBudget, TransferChecked, Memo-nonce]) and forwards it
+ * opaque over 0xEE03. The device field-verifies the payment fields (amount /
+ * mint / payTo-ATA / owner) against the offer, ed25519-signs M, and returns
+ * ONLY the 64-byte signature (base58) over 0xEE04 — the full tx never crosses
+ * BLE (it would overflow MTU 512). cloud inserts the sig + submits to PayAI.
+ *
+ * The buyer's ed25519 pubkey (= owner account in M) cannot be recovered from a
+ * signature, so it is sent explicitly: the first 0xEE01 START of each
+ * connection carries it (byte[0]=cmd, byte[1..]=base58 pubkey); 003 relays it
+ * to cloud so M can be built. Because that pubkey must reach cloud BEFORE the
+ * params-offer (cloud gates M-build on it), the device must know rail=solana
+ * at connect time — so the rail is configured at start (s_rail_solana_cfg),
+ * not discovered from the offer. The per-offer parse re-affirms it. */
+static int      s_rail_solana_cfg = 0;      /* 1 if started in solana-x402 mode (config) */
+static int      s_rail_solana = 0;          /* 1 if current offer is solana-x402 */
+static uint8_t  s_sol_mint[32] = {0};       /* USDC mint (offer.asset/mint, base58-decoded) */
+static uint8_t  s_sol_pay_to[32] = {0};     /* seller owner pubkey (offer.payTo, base58-decoded) */
+static int      s_sol_have_params = 0;      /* 1 once mint+payTo decoded for this session */
+static int      s_sol_pubkey_sent = 0;      /* per-connection: buyer pubkey sent on first START */
 
 /* Forward decls */
 static int gap_event(struct ble_gap_event *event, void *arg);
@@ -526,6 +556,122 @@ static void sign_and_send_slice_mpp(const char *slice_json)
      * Buying only stops when the price rises above threshold (mpp_pause). */
 }
 
+/* ---- Solana x402: field-verify the cloud-built message M, ed25519-sign it,
+ * and return only the signature (wire-contract §2, spec §6). 0xEE03 carries
+ * M opaque as {"slice_id":N,"msg_b64":"<base64 canonical 3-ix M>"}; 0xEE04
+ * returns {rail,slice_id,amount,sig(base58),msg_ref}. The device NEVER builds
+ * the tx and NEVER transmits it (it would overflow MTU 512) — cloud assembles
+ * the tx from M + this sig and submits to PayAI. */
+static void sign_and_send_slice_solana(const char *slice_json)
+{
+    if (!s_sol_have_params) {
+        ESP_LOGW(TAG, "solana slice without params (mint/payTo) — offer incomplete");
+        snprintf(s_result.error, sizeof(s_result.error), "sol: no params");
+        return;
+    }
+
+    /* Single price source = offer.amount (mirrored into price_per_slice; also
+     * the value baked into M.amount, which field-verify re-checks below). Path B
+     * mid-stream guard: price rose above threshold between the offer and this
+     * 0xEE03 → pause in place (no disconnect), don't sign. */
+    uint64_t amount = s_result.price_per_slice;
+    if (s_result.auto_mode && amount > s_result.threshold) {
+        mpp_pause();                /* path B is rail-neutral: 1-byte STOP on 0xEE01 */
+        return;
+    }
+    if (s_buy_paused) return;       /* paused: ignore any stray 0xEE03 */
+
+    /* 003's per-slice counter — echoed back so cloud reconciles accounting.
+     * (The OLED keeps its own per-window slices_paid; these are decoupled.) */
+    uint32_t slice_id = 0;
+    {
+        char idbuf[20] = {0};
+        jget(slice_json, "slice_id", idbuf, sizeof(idbuf));
+        slice_id = (uint32_t)strtoul(idbuf, NULL, 10);
+    }
+
+    /* Extract + base64-decode the canonical message M (cloud-built, opaque). */
+    static char m_b64[640];
+    if (!jget(slice_json, "msg_b64", m_b64, sizeof(m_b64)) || !m_b64[0]) {
+        ESP_LOGW(TAG, "solana 0xEE03 missing msg_b64");
+        return;
+    }
+    static uint8_t M[400];          /* canonical 3-ix M is 339B; headroom for layout */
+    size_t m_len = 0;
+    if (mbedtls_base64_decode(M, sizeof(M), &m_len,
+                              (const unsigned char *)m_b64, strlen(m_b64)) != 0 ||
+        m_len == 0) {
+        ESP_LOGE(TAG, "solana M base64 decode failed");
+        snprintf(s_result.error, sizeof(s_result.error), "sol b64");
+        return;
+    }
+
+    /* msg_ref = SHA256(M)[:8] as hex (16 chars) — cloud's cache key, computed
+     * independently from the exact bytes the device signs. */
+    uint8_t digest[32];
+    mbedtls_sha256(M, m_len, digest, 0);
+    char msg_ref[17];
+    boat_bytes_to_hex(digest, 8, msg_ref);
+
+    /* Self-custody field-verify (spec §6): confirm M authorizes exactly
+     * `amount` USDC to payTo's ATA with THIS device as the signing authority,
+     * BEFORE signing. boat derives ATA(payTo, mint) on-device (never trusts a
+     * cloud-supplied dstATA) and memcmps the canonical-layout offsets. */
+    boat_sol_x402_fields_t f = {
+        .amount      = amount,
+        .mint        = s_sol_mint,
+        .pay_to      = s_sol_pay_to,
+        .owner       = s_kp->ed25519_pk,
+        .off_amount  = BOAT_SOL_X402_OFF_AMOUNT,
+        .off_mint    = BOAT_SOL_X402_OFF_MINT,
+        .off_dst_ata = BOAT_SOL_X402_OFF_DST_ATA,
+        .off_owner   = BOAT_SOL_X402_OFF_OWNER,
+    };
+    if (boat_sol_x402_field_verify(M, m_len, &f) != BOAT_OK) {
+        ESP_LOGE(TAG, "solana field-verify REJECTED (amount/mint/payTo/owner mismatch)");
+        snprintf(s_result.error, sizeof(s_result.error), "sol verify rejected");
+        return;                     /* never sign a message we couldn't verify */
+    }
+
+    /* ed25519-sign the exact M bytes (no SHA-256 pre-hash — ed25519 hashes
+     * internally; this is the same byte string cloud will re-use). */
+    uint8_t sig[64];
+    boat_err_t err = boat_ed25519_sign(s_kp, M, m_len, sig);
+    if (err != BOAT_OK) {
+        ESP_LOGE(TAG, "boat_ed25519_sign failed: %d", err);
+        snprintf(s_result.error, sizeof(s_result.error), "sol sign: %d", err);
+        s_result.state = BLE_BUYER_ERROR;
+        return;
+    }
+    char sig_b58[96];
+    boat_base58_encode(sig, 64, sig_b58, sizeof(sig_b58));
+
+    static char pay_json[256];
+    int len = snprintf(pay_json, sizeof(pay_json),
+        "{\"rail\":\"solana-x402\",\"slice_id\":%" PRIu32 ","
+        "\"amount\":%" PRIu64 ",\"sig\":\"%s\",\"msg_ref\":\"%s\"}",
+        slice_id, amount, sig_b58, msg_ref);
+
+    s_result.last_write_len = len;
+    int rc = ble_gattc_write_flat(s_conn, h_slice_payment,
+                                   pay_json, (uint16_t)len, NULL, NULL);
+    s_result.last_write_rc = rc;
+    if (rc != 0) {
+        ESP_LOGE(TAG, "solana BLE write failed: %d (len=%d)", rc, len);
+        snprintf(s_result.error, sizeof(s_result.error), "write:%d len=%d", rc, len);
+        s_result.state = BLE_BUYER_ERROR;
+        return;
+    }
+
+    s_result.slices_paid++;
+    s_result.total_paid += amount;
+    s_last_slice_price = amount;    /* OLED MINING price, fixed until next slice */
+    oled_update();
+    ESP_LOGI(TAG, "solana slice #%" PRIu32 " (003 id=%" PRIu32 ") amount=%" PRIu64
+             " ref=%s (%d B)", s_result.slices_paid, slice_id, amount, msg_ref, len);
+    /* Path B: continuous buy; only a price rise above threshold stops it. */
+}
+
 /* ---- Sign a slice payment and write to eCandle ---- */
 
 static void sign_and_send_slice(const char *slice_json)
@@ -538,6 +684,12 @@ static void sign_and_send_slice(const char *slice_json)
     /* MPP/Tempo rail: cumulative voucher path (selected by the current offer). */
     if (s_rail_mpp) {
         sign_and_send_slice_mpp(slice_json);
+        return;
+    }
+
+    /* Solana x402 rail: per-slice SPL TransferChecked, sign cloud's M (0xEE03). */
+    if (s_rail_solana) {
+        sign_and_send_slice_solana(slice_json);
         return;
     }
 
@@ -882,6 +1034,7 @@ static void subscribe_notifications(void)
 {
     uint8_t cccd[2] = {0x01, 0x00};
     s_start_sent = 0; /* new session: arm START guard + safety timer */
+    s_sol_pubkey_sent = 0; /* new connection: re-send buyer pubkey on first solana START */
     /* Arm safety timer: forces START if the CCCD chain stalls after offer. */
     xTimerPendFunctionCall((PendedFunction_t)force_start_pended, NULL, 0,
                            pdMS_TO_TICKS(100));
@@ -998,6 +1151,43 @@ static void do_write_stream_request(void)
 {
     if (s_start_sent) return;        /* idempotent: chain + safety-timer may both call */
     s_start_sent = 1;
+
+    /* Solana x402: the START is not the legacy JSON. It is a 1-byte cmd
+     * (0x02 = START) optionally followed by the buyer's base58 ed25519 pubkey,
+     * sent on the FIRST START of each connection. 003 relays byte[1..] to cloud
+     * (owner account for M); ed25519 pubkeys can't be recovered from a sig, so
+     * this explicit hand-off must precede the params-offer (cloud gates M-build
+     * on it). Path-B RESUME/STOP afterwards are plain 1-byte writes (mpp_pause/
+     * mpp_resume) — the pubkey is sent once per connection. */
+    if (s_rail_solana_cfg) {
+        uint8_t sb[64];
+        sb[0] = 0x02;                                  /* START */
+        int plen = 1;
+        if (!s_sol_pubkey_sent) {
+            char addr[48] = {0};
+            boat_sol_address(s_kp, addr, sizeof(addr));   /* base58(ed25519_pk) */
+            size_t al = strlen(addr);
+            if (al > 0 && al < sizeof(sb) - 1) {
+                memcpy(sb + 1, addr, al);
+                plen = 1 + (int)al;
+                s_sol_pubkey_sent = 1;
+            }
+        }
+        s_result.state = BLE_BUYER_NEGOTIATING;
+        s_result.dbg_start_attempts++;
+        s_result.dbg_start_handle = h_stream_request;
+        int rc = ble_gattc_write_no_rsp_flat(s_conn, h_stream_request, sb, (uint16_t)plen);
+        s_result.dbg_start_rc = rc;
+        ESP_LOGI(TAG, "solana START (%d B, pubkey=%s)", plen,
+                 (plen > 1) ? "carried" : "already-sent");
+        if (rc != 0) {
+            ESP_LOGE(TAG, "solana START write failed: %d", rc);
+            snprintf(s_result.error, sizeof(s_result.error), "sol start: %d", rc);
+            s_result.state = BLE_BUYER_ERROR;
+        }
+        return;
+    }
+
     char req[256];
     int len = snprintf(req, sizeof(req),
         "{\"action\":\"stream_request\","
@@ -1042,12 +1232,16 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
 
         /* Rail detection: a JSON offer with rail=="mpp-tempo" selects the MPP
          * path; otherwise the legacy Circle path runs unchanged (additive). */
-        char rail[20] = {0};
+        char rail[24] = {0};
         jget(json, "rail", rail, sizeof(rail));
-        s_rail_mpp = (strstr(rail, "mpp-tempo") != NULL);
+        s_rail_mpp    = (strstr(rail, "mpp-tempo") != NULL);
+        /* Solana mode is configured at start (s_rail_solana_cfg) because the
+         * rail must be known before the offer; an offer's rail field only
+         * re-affirms it (never flips a configured solana session back to legacy). */
+        s_rail_solana = s_rail_solana_cfg || (strstr(rail, "solana-x402") != NULL);
 
-        if (s_rail_mpp) {
-            /* MPP single price source = offer.amount (re-notified on change). */
+        if (s_rail_mpp || s_rail_solana) {
+            /* MPP + Solana single price source = offer.amount (re-notified on change). */
             s_result.price_per_slice = jget_u64(json, "amount");
         } else {
             s_result.price_per_slice = jget_u64(json, "price_per_slice");
@@ -1057,11 +1251,30 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
                 s_result.price_per_slice = jget_u64(json, "amount");
         }
 
-        char pay_to[43] = {0};
-        jget(json, "payTo", pay_to, sizeof(pay_to));
-        if (pay_to[0]) {
-            strncpy(s_result.seller_addr, pay_to, sizeof(s_result.seller_addr) - 1);
-            boat_hex_to_bytes(pay_to, s_seller_addr, 20);
+        if (s_rail_solana) {
+            /* Solana: payTo + mint are base58 ed25519/SPL-mint pubkeys (not ETH
+             * hex). Decode both to 32B for the field-verify; cache for the
+             * session (they don't change). asset==mint per the x402 offer. */
+            char pay_to[64] = {0}, mint_b58[64] = {0};
+            jget(json, "payTo", pay_to, sizeof(pay_to));
+            if (!jget(json, "asset", mint_b58, sizeof(mint_b58)) || !mint_b58[0])
+                jget(json, "mint", mint_b58, sizeof(mint_b58));
+            s_sol_have_params = (pay_to[0] && mint_b58[0] &&
+                                 boat_base58_decode(pay_to,   s_sol_pay_to, 32) == 32 &&
+                                 boat_base58_decode(mint_b58, s_sol_mint,   32) == 32);
+            if (s_sol_have_params)
+                strncpy(s_result.seller_addr, pay_to, sizeof(s_result.seller_addr) - 1);
+            else
+                ESP_LOGW(TAG, "solana offer: bad/missing payTo or mint base58");
+            ESP_LOGI(TAG, "solana offer: amount=%" PRIu64 " payTo=%s",
+                     s_result.price_per_slice, pay_to);
+        } else {
+            char pay_to[43] = {0};
+            jget(json, "payTo", pay_to, sizeof(pay_to));
+            if (pay_to[0]) {
+                strncpy(s_result.seller_addr, pay_to, sizeof(s_result.seller_addr) - 1);
+                boat_hex_to_bytes(pay_to, s_seller_addr, 20);
+            }
         }
 
         if (s_rail_mpp) {
@@ -1094,15 +1307,21 @@ static void handle_notify(uint16_t attr_handle, const uint8_t *data, uint16_t le
         }
 
         /* Don't start a session we can't pay for: MPP requires a channelId
-         * (D's escrow gate guarantees one, this is defensive). */
+         * (D's escrow gate guarantees one, this is defensive); Solana requires
+         * decoded payTo+mint to field-verify the cloud-built message. */
         if (s_rail_mpp && !s_have_channel) {
             ESP_LOGW(TAG, "MPP offer without channelId — not starting session");
             oled_update();
             return;
         }
+        if (s_rail_solana && !s_sol_have_params) {
+            ESP_LOGW(TAG, "solana offer without payTo/mint — not starting session");
+            oled_update();
+            return;
+        }
 
         s_result.state = BLE_BUYER_STREAMING;
-        if (s_rail_mpp) {
+        if (s_rail_mpp || s_rail_solana) {
             /* Path B: the offer is the price source + buy/pause control; the 5s
              * 0xEE03 SliceRequest drives signing. Decide buy vs skip by the live
              * price, staying on one connection (no disconnect churn). */
@@ -1506,6 +1725,16 @@ esp_err_t ble_buyer_start_auto(const char *device_name,
     esp_err_t err = ble_buyer_start(device_name, max_slices, slice_seconds);
     s_pending_auto = 0; /* consumed */
     return err;
+}
+
+/* Select the Solana x402 rail for this run. Must be called BEFORE start so the
+ * connect-time START carries the buyer's base58 pubkey (cloud needs it before
+ * building M; rail can't be discovered from the offer, which arrives later). */
+void ble_buyer_set_rail_solana(int on)
+{
+    s_rail_solana_cfg = on ? 1 : 0;
+    s_rail_solana     = on ? 1 : 0;   /* re-affirmed by each offer's rail field */
+    ESP_LOGI(TAG, "rail config: solana-x402 %s", on ? "ON" : "off");
 }
 
 esp_err_t ble_buyer_start(const char *device_name,

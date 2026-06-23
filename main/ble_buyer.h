@@ -72,6 +72,12 @@ esp_err_t ble_buyer_start(const char *device_name,
                            uint32_t max_slices,
                            uint32_t slice_seconds);
 
+/* Select the Solana x402 rail for the next start (per-slice SPL TransferChecked,
+ * device field-verifies + ed25519-signs the cloud-built message). Call BEFORE
+ * ble_buyer_start_auto/start so the connect-time START carries the buyer pubkey.
+ * on=0 restores the default (legacy Circle / MPP rail, selected per-offer). */
+void ble_buyer_set_rail_solana(int on);
+
 /* Get current session result */
 const ble_buyer_result_t *ble_buyer_get_result(void);
 
@@ -94,6 +100,7 @@ void boat_auto_clear(void);
 static inline esp_err_t ble_buyer_init(const boat_keypair_t *kp) { return ESP_OK; }
 static inline esp_err_t ble_buyer_start_auto(const char *n, uint64_t t, uint32_t m, uint32_t s) { return ESP_OK; }
 static inline esp_err_t ble_buyer_start(const char *n, uint32_t m, uint32_t s) { return ESP_OK; }
+static inline void ble_buyer_set_rail_solana(int on) {}
 static inline const void *ble_buyer_get_result(void) { return NULL; }
 static inline const char *ble_buyer_signer_address(void) { return ""; }
 static inline void ble_buyer_cancel(void) {}

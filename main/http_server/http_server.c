@@ -1435,6 +1435,13 @@ static esp_err_t POST_ble_buy_start(httpd_req_t *req)
     char *th = strstr(body, "\"threshold\":");
     if (th) threshold = (uint64_t)atoi(th + 12);
 
+    /* Rail select: {"rail":"solana-x402"} runs the Solana x402 rail (per-slice
+     * SPL TransferChecked; device sends its base58 pubkey in the connect-time
+     * START + field-verifies/ed25519-signs the cloud-built message). Anything
+     * else keeps the default legacy/MPP rail (selected per-offer). Must be set
+     * before start so the pubkey-carrying START fires on connect. */
+    ble_buyer_set_rail_solana(strstr(body, "\"rail\":\"solana-x402\"") != NULL);
+
     esp_err_t err;
     if (auto_mode) {
         err = ble_buyer_start_auto(target, threshold, max_slices, slice_seconds);
